@@ -1,0 +1,1703 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<!--
+  AI 助教批閱工作站（Gemini 獨立版）
+  原作：Ray's Classroom Lab・Design by Ray Chen／陳耿睿
+  改造說明：脫離 Claude Artifact 限制，改接 Google Gemini API（支援串流與多模態圖片辨識），
+  並支援一般瀏覽器直接下載批改 PDF 與全班成績表 CSV。雙擊本檔案或部署於靜態網頁即可使用。
+-->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 助教批閱工作站（Gemini 獨立版）</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=LXGW+WenKai+TC:wght@400;700&family=Noto+Sans+TC:wght@400;500;700&display=swap">
+<style>
+/* Layout: app shell — header / [notebook stage | grading side panel]; landscape & iPad first, stacks under 1024px */
+:root{
+  --bg:#e7ece8; --panel:#fafbf9; --line:#d2dad4; --fg:#1b2620; --muted:#5b6a61;
+  --accent:#2b6a4b; --accent-soft:#e0eee5; --on-accent:#ffffff;
+  --pen:#c8282e; --pen-soft:#fbe7e6;
+  --paper:#fdfdf8; --grid:#93c1a1; --paper-muted:#7e9a88; --student:#22346c; --red-ink:#cc2229; --red-wash:rgba(204,34,41,.11); --sheet-shadow:rgba(28,48,38,.16);
+  --f-ui:"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;
+  --f-hand:"LXGW WenKai TC","Kaiti TC","BiauKai","DFKai-SB","STKaiti",serif;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#101512; --panel:#18201b; --line:#2b3630; --fg:#e2eae5; --muted:#9aaba1;
+  --accent:#7cc49f; --accent-soft:#1d3127; --on-accent:#0c1a12; --pen:#ff8a86; --pen-soft:#3a1d1e;
+  --paper:#ecefe7; --grid:#86b394; --paper-muted:#6f8a78; --student:#1d2c60; --red-ink:#c11f27; --sheet-shadow:rgba(0,0,0,.5); color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#101512; --panel:#18201b; --line:#2b3630; --fg:#e2eae5; --muted:#9aaba1;
+  --accent:#7cc49f; --accent-soft:#1d3127; --on-accent:#0c1a12; --pen:#ff8a86; --pen-soft:#3a1d1e;
+  --paper:#ecefe7; --grid:#86b394; --paper-muted:#6f8a78; --student:#1d2c60; --red-ink:#c11f27; --sheet-shadow:rgba(0,0,0,.5); color-scheme:dark}
+html,body,#root{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font-family:var(--f-ui)}
+.hand{font-family:var(--f-hand)}
+.vt{writing-mode:vertical-rl;text-orientation:upright}
+.sheet{background:var(--paper);box-shadow:0 1px 2px var(--sheet-shadow),0 12px 28px -10px var(--sheet-shadow);border-radius:4px}
+.tnum{font-variant-numeric:tabular-nums}
+h1,h2,h3{text-wrap:balance}
+@keyframes sheetIn{from{opacity:.0;transform:translateX(-14px)}to{opacity:1;transform:none}}
+.sheet-in{animation:sheetIn .28s ease-out}
+@keyframes inkIn{from{opacity:0}to{opacity:1}}
+.ink{animation:inkIn .35s ease-out both}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,label:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script>
+tailwind.config={theme:{extend:{colors:{bg:'var(--bg)',panel:'var(--panel)',line:'var(--line)',fg:'var(--fg)',muted:'var(--muted)',accent:'var(--accent)',accentsoft:'var(--accent-soft)',onaccent:'var(--on-accent)',pen:'var(--pen)',pensoft:'var(--pen-soft)'}}}}
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/lucide-react@0.263.1/dist/umd/lucide-react.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script>
+/* ===== 純邏輯：解析、排版、範例資料、Gemini API 適配與瀏覽器下載 ===== */
+const clamp=(n,a,b)=>Math.min(b,Math.max(a,n));
+const obj=v=> v&&typeof v==='object'&&!Array.isArray(v)?v:{};
+const asArr=v=> Array.isArray(v)?v:(v&&typeof v==='object')?Object.entries(v).map(([k,x])=>(x&&typeof x==='object'&&!Array.isArray(x))?{id:k,name:k,...x}:x):(v==null||v==='')?[]:[v];
+const str=v=> v==null?'':typeof v==='string'?v:Array.isArray(v)?v.map(str).join(''):typeof v==='object'?str(v.text??v.content??''):String(v);
+const chars=s=>Array.from(s||'');
+
+/* ===== Gemini API 獨立版設定與呼叫層 ===== */
+const GEMINI_API_BASE='https://generativelanguage.googleapis.com/v1beta';
+const DEFAULT_GEMINI_CFG={
+  apiKey:'',
+  standardModel:'gemini-4-hydrogen',
+  liteModel:'gemini-3.5-flash-lite',
+  maxPages:6
+};
+const PRESET_MODELS=[
+  {id:'gemini-4-hydrogen',label:'gemini-4-hydrogen（快速均衡・含免費額度・推薦標準模式）'},
+  {id:'gemini-3.5-flash-lite',label:'gemini-3.5-flash-lite（超省額度快速・推薦全班批次）'},
+  {id:'gemini-3.8-flash',label:'gemini-3.8-flash（高速 Flash 模型）'},
+  {id:'gemini-4-neon',label:'gemini-4-neon（旗艦智慧・手寫辨識高精度）'},
+  {id:'gemini-4-argon',label:'gemini-4-argon（高效推理模型）'},
+  {id:'gemini-4-carbon',label:'gemini-4-carbon（最強旗艦推理模型）'},
+  {id:'gemini-3.1-flash-lite',label:'gemini-3.1-flash-lite（輕量高速模型）'},
+];
+const isLegacyModel=id=>/^gemini-(1\.0|1\.5|2\.0|2\.5)-/i.test(String(id||'').trim());
+function normalizeGeminiCfg(raw){
+  const merged={...DEFAULT_GEMINI_CFG,...obj(raw)};
+  if(!merged.standardModel||isLegacyModel(merged.standardModel))merged.standardModel=DEFAULT_GEMINI_CFG.standardModel;
+  if(!merged.liteModel||isLegacyModel(merged.liteModel))merged.liteModel=DEFAULT_GEMINI_CFG.liteModel;
+  merged.maxPages=clamp(Number(merged.maxPages)||DEFAULT_GEMINI_CFG.maxPages,1,10);
+  return merged;
+}
+
+function blobToBase64(blob){
+  return new Promise((resolve,reject)=>{
+    const r=new FileReader();
+    r.onload=()=>{const res=String(r.result||'');resolve(res.slice(res.indexOf(',')+1));};
+    r.onerror=()=>reject(new Error('read_blob_failed'));
+    r.readAsDataURL(blob);
+  });
+}
+
+async function listGeminiModels(apiKey){
+  const key=String(apiKey||'').trim();
+  if(!key)throw {code:'missing_api_key'};
+  let resp;
+  try{
+    resp=await fetch(`${GEMINI_API_BASE}/models?pageSize=100`,{
+      method:'GET',
+      headers:{'x-goog-api-key':key}
+    });
+  }catch(e){
+    throw {code:'network_error',message:e?.message};
+  }
+  if(!resp.ok){
+    let detail='';
+    try{const j=await resp.json();detail=j?.error?.message||'';}catch(e){}
+    if(resp.status===400||resp.status===401||resp.status===403)throw {code:'invalid_api_key',message:detail};
+    if(resp.status===429)throw {code:'rate_limited',message:detail};
+    throw {code:'api_error',message:detail||`HTTP ${resp.status}`};
+  }
+  const data=await resp.json();
+  return (data.models||[])
+    .filter(m=>Array.isArray(m.supportedGenerationMethods)&&m.supportedGenerationMethods.includes('generateContent'))
+    .map(m=>({
+      id:String(m.name||'').replace(/^models\//,''),
+      label:`${String(m.name||'').replace(/^models\//,'')}${m.displayName?`（${m.displayName}）`:''}`
+    }))
+    .filter(m=>/gemini/i.test(m.id)&&!isLegacyModel(m.id)&&!/embedding|imagen|veo|tts|audio|live|transcribe|robotics|decision|genie|image/i.test(m.id));
+}
+
+function waitMs(ms,signal){
+  return new Promise((resolve,reject)=>{
+    if(signal?.aborted)return reject({code:'cancelled'});
+    const t=setTimeout(()=>{signal?.removeEventListener('abort',onAbort);resolve();},ms);
+    const onAbort=()=>{clearTimeout(t);reject({code:'cancelled'});};
+    signal?.addEventListener('abort',onAbort,{once:true});
+  });
+}
+
+function createGeminiSampler(cfg){
+  const key=String(cfg?.apiKey||'').trim();
+  if(!key)return null;
+  const norm=normalizeGeminiCfg(cfg);
+  const standardModel=String(norm.standardModel).trim();
+  const liteModel=String(norm.liteModel).trim();
+
+  async function callOnce(model,body,opts){
+    const url=`${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+    let resp;
+    try{
+      resp=await fetch(url,{
+        method:'POST',
+        headers:{
+          'Content-Type':'application/json',
+          'x-goog-api-key':key
+        },
+        body:JSON.stringify(body),
+        signal:opts.signal
+      });
+    }catch(e){
+      if(e?.name==='AbortError')throw {code:'cancelled'};
+      throw {code:'network_error',message:e?.message};
+    }
+
+    if(!resp.ok){
+      let detail='',statusStr='';
+      try{const j=await resp.json();detail=j?.error?.message||'';statusStr=j?.error?.status||'';}catch(e){}
+      if(resp.status===401||resp.status===403||/API_KEY|API key/i.test(detail+statusStr))throw {code:'invalid_api_key',message:detail};
+      if(resp.status===404)throw {code:'model_not_found',message:detail||model};
+      if(resp.status===429)throw {code:'rate_limited',message:detail};
+      if(resp.status===503||resp.status===500||/high demand|overloaded|unavailable/i.test(detail+statusStr))throw {code:'overloaded',message:detail||`HTTP ${resp.status}`};
+      if(resp.status===413||/too large|payload/i.test(detail))throw {code:'prompt_too_large',message:detail};
+      if(resp.status===400)throw {code:'invalid_request',message:detail};
+      throw {code:'api_error',message:detail||`HTTP ${resp.status}`};
+    }
+
+    const reader=resp.body?.getReader();
+    if(!reader)throw {code:'network_error',message:'瀏覽器不支援串流讀取'};
+    const decoder=new TextDecoder('utf-8');
+    let buf='',fullText='',finishReason='',sawThought=false;
+
+    const processChunk=jsonStr=>{
+      if(!jsonStr||jsonStr==='[DONE]')return;
+      let chunk;
+      try{chunk=JSON.parse(jsonStr);}catch(e){return;}
+      if(chunk?.promptFeedback?.blockReason){
+        throw {code:'refused',message:chunk.promptFeedback.blockReason};
+      }
+      const cand=chunk?.candidates?.[0];
+      if(!cand)return;
+      if(cand.finishReason)finishReason=cand.finishReason;
+      const cParts=cand?.content?.parts||[];
+      for(const p of cParts){
+        if(p.thought){
+          if(!sawThought&&!fullText){sawThought=true;opts.onThinking&&opts.onThinking(model);}
+          continue;
+        }
+        if(typeof p.text==='string'&&p.text){
+          fullText+=p.text;
+          opts.onText&&opts.onText({text:fullText,model});
+        }
+      }
+    };
+
+    try{
+      while(true){
+        const {value,done}=await reader.read();
+        if(done)break;
+        buf+=decoder.decode(value,{stream:true});
+        const events=buf.split(/\r?\n\r?\n/);
+        buf=events.pop()||'';
+        for(const ev of events){
+          const dataLines=ev.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim());
+          if(dataLines.length)processChunk(dataLines.join('\n'));
+        }
+      }
+      if(buf.trim()){
+        const dataLines=buf.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim());
+        if(dataLines.length)processChunk(dataLines.join('\n'));
+      }
+    }catch(e){
+      if(e?.name==='AbortError'||e?.code==='cancelled')throw {code:'cancelled'};
+      if(e?.code)throw {...e,text:fullText};
+      throw {code:'network_error',message:e?.message,text:fullText};
+    }
+
+    if(['SAFETY','RECITATION','PROHIBITED_CONTENT','BLOCKLIST','SPII'].includes(finishReason)&&!fullText.trim()){
+      throw {code:'refused',message:finishReason};
+    }
+    if(!fullText.trim())throw {code:'empty_completion'};
+    return {text:fullText,truncated:finishReason==='MAX_TOKENS',model};
+  }
+
+  return async function geminiSample(prompt,opts={}){
+    const primary=(opts.modelTier==='default'||opts.modelTier==='quick')?liteModel:standardModel;
+    const parts=[];
+    if(Array.isArray(opts.images)&&opts.images.length){
+      for(const img of opts.images){
+        const b64=await blobToBase64(img);
+        parts.push({inlineData:{mimeType:img.type||'image/jpeg',data:b64}});
+      }
+    }
+    parts.push({text:prompt});
+
+    const generationConfig={};
+    if(opts.jsonMode){
+      generationConfig.responseMimeType='application/json';
+    }
+
+    const body={
+      contents:[{role:'user',parts}],
+      ...(Object.keys(generationConfig).length?{generationConfig}:{})
+    };
+
+    /* 503 尖峰忙碌自動重試與無縫切換備援模型 */
+    const steps=[
+      {model:primary,delay:0},
+      {model:primary,delay:2500,msg:`${primary} 尖峰忙碌，2.5 秒後自動重試……`},
+    ];
+    if(liteModel&&liteModel!==primary){
+      steps.push({model:liteModel,delay:1000,msg:`${primary} 仍忙碌，自動切換備援模型 ${liteModel}……`});
+      steps.push({model:liteModel,delay:4000,msg:`伺服器尖峰忙碌，4 秒後最後自動重試（${liteModel}）……`});
+    }else{
+      steps.push({model:primary,delay:4500,msg:`伺服器尖峰忙碌，4.5 秒後最後自動重試（${primary}）……`});
+    }
+
+    let lastErr=null;
+    for(let i=0;i<steps.length;i++){
+      const s=steps[i];
+      if(s.delay>0){
+        opts.onStatus&&opts.onStatus(s.msg);
+        await waitMs(s.delay,opts.signal);
+        opts.onStatus&&opts.onStatus(`Gemini（${s.model}）正在重新連線並辨識……`);
+      }
+      try{
+        return await callOnce(s.model,body,opts);
+      }catch(e){
+        lastErr=e;
+        if(e?.code!=='overloaded'||i===steps.length-1)throw e;
+      }
+    }
+    throw lastErr;
+  };
+}
+
+/* ===== 標準瀏覽器檔案下載（PDF / CSV） ===== */
+const browserDownloads={
+  async save({filename,data}){
+    const blob=data instanceof Blob?data:new Blob([data]);
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;
+    a.download=filename||'download';
+    a.style.display='none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(url),15000);
+  }
+};
+
+/* 直書用的標點直排字形 */
+const VERT={'，':'︐','、':'︑','。':'︒','：':'︓','；':'︔','！':'︕','？':'︖','「':'﹁','」':'﹂','『':'﹃','』':'﹄','（':'︵','）':'︶','…':'︙','—':'︱','《':'︽','》':'︾','〈':'︿','〉':'﹀','(':'︵',')':'︶',',':'︐',':':'︓',';':'︔','!':'︕','?':'︖'};
+const toVert=s=>chars(s).map(ch=>VERT[ch]||ch).join('');
+
+const DIMS=[
+  {name:'立意取材',desc:'能依據題目或寫作任務，適切地統整、運用材料，並能進一步闡述說明以凸顯主旨。'},
+  {name:'結構組織',desc:'文章結構完整，脈絡分明，且內容前後連貫。'},
+  {name:'遣詞造句',desc:'能精確使用語詞，並有效運用各種句型使文句流暢。'},
+  {name:'錯別字、格式與標點符號',desc:'幾乎沒有錯別字，以及格式、標點符號運用上的錯誤。'},
+];
+const stageOf=g=> /^[七八九]/.test(g||'')?'國中':'國小';
+
+/* [c1]…[/c1] 標記 */
+const TAG=/\[\[?\s*(\/?)\s*([A-Za-z]{0,3}\d{0,4})\s*\]\]?/g;
+function parseCells(s,st,valid,validG){
+  validG=validG||(()=>false);
+  const cells=[]; s=String(s||'').replace(/[\r\n]/g,'');
+  const push=t=>{for(const ch of chars(t)){const blank=ch===' '||ch==='　'||ch==='□'||ch==='\t';
+    cells.push({ch:blank?'':ch,cid:!blank&&st.open&&valid(st.open)?st.open:null,gid:!blank&&st.good&&validG(st.good)?st.good:null});}};
+  let last=0;
+  for(const m of s.matchAll(TAG)){
+    push(s.slice(last,m.index));
+    const isG=/^g/i.test(m[2]);
+    if(m[1]){ if(isG) st.good=null; else st.open=null; }
+    else if(m[2]){ if(isG) st.good=m[2]; else st.open=m[2]; }
+    last=m.index+m[0].length;
+  }
+  push(s.slice(last));
+  return cells;
+}
+
+/* 段落 → 依格數自動排版成直行與頁面（範例與備援用） */
+function layoutDoc(title,paras,N,perPage,valid,validG){
+  const blocks=[];
+  if(title) blocks.push({type:'title',note:'',continued:false,cols:[parseCells('　　　　'+title,{},valid,validG).slice(0,N)]});
+  paras.forEach(p=>{const cells=parseCells('　　'+p.text,{},valid,validG);const cols=[];for(let i=0;i<cells.length;i+=N)cols.push(cells.slice(i,i+N));blocks.push({type:'para',note:p.note||'',continued:false,cols});});
+  const pages=[];let cur=null;
+  blocks.forEach(b=>{let rest=b.cols,first=true;while(rest.length){if(!cur||cur.n>=perPage){cur={N,blocks:[],n:0};pages.push(cur);}const room=perPage-cur.n;cur.blocks.push({...b,note:first?b.note:'',continued:!first,cols:rest.slice(0,room)});cur.n+=Math.min(room,rest.length);rest=rest.slice(room);first=false;}});
+  return pages.map(p=>({N:p.N,blocks:p.blocks}));
+}
+
+/* AI 回覆 → 內部文件格式 */
+function buildDoc(raw,extra){
+  raw=obj(raw);extra=extra||{};
+  const corrections={};
+  asArr(raw.corrections).forEach((c,i)=>{c=obj(c);const id=str(c.id).trim()||('c'+(i+1));if(corrections[id])return;
+    corrections[id]={id,type:str(c.type).trim()||'修正',original:str(c.original),suggested:str(c.suggested),reason:str(c.reason).trim(),page:null};});
+  const valid=id=>!!corrections[id];
+  const goods={};
+  asArr(raw.goods).forEach((g,i)=>{g=obj(g);const id=str(g.id).trim()||('g'+(i+1));if(goods[id])return;goods[id]={id,text:str(g.text).trim(),reason:str(g.reason).trim(),page:null,_t:''};});
+  const validG=id=>!!goods[id];
+  const st={};
+  let pages=asArr(raw.pages).map(p=>{p=obj(p);
+    const blocks=asArr(p.blocks).map(b=>{b=obj(b);const type=/title|題/i.test(str(b.type))?'title':'para';
+      const cols=asArr(b.columns).map(s=>parseCells(str(s),st,valid,validG)).filter(c=>c.some(x=>x.ch));
+      return {type,note:type==='title'?'':str(b.note).trim(),continued:!!b.continued,cols};}).filter(b=>b.cols.length);
+    const longest=Math.max(0,...blocks.flatMap(b=>b.cols.map(c=>c.length)));
+    const given=parseInt(p.cellsPerColumn,10);
+    const N=Math.max(given>=8&&given<=40?given:0,longest)||18;
+    return {N,blocks};}).filter(p=>p.blocks.length);
+  if(!pages.length){
+    const paras=asArr(raw.paragraphs).map(x=>x&&typeof x==='object'?{text:str(x.text),note:str(x.note)}:{text:str(x),note:''}).filter(p=>p.text.trim());
+    pages=layoutDoc(str(raw.title),paras,18,10,valid,validG);
+  }
+  const order=[];
+  pages.forEach((p,pi)=>p.blocks.forEach(b=>b.cols.forEach(col=>col.forEach(c=>{if(!c.cid)return;const k=corrections[c.cid];if(k.page===null){k.page=pi;k._t='';order.push(c.cid);}k._t+=c.ch;}))));
+  order.forEach(id=>{const k=corrections[id];if(!k.original)k.original=k._t;delete k._t;});
+  pages.forEach((p,pi)=>p.blocks.forEach(b=>b.cols.forEach(col=>col.forEach(c=>{if(!c.gid)return;const k=goods[c.gid];if(k.page===null)k.page=pi;k._t+=c.ch;}))));
+  const goodOrder=Object.keys(goods).filter(id=>goods[id].page!==null);
+  goodOrder.forEach(id=>{const k=goods[id];if(!k.text)k.text=k._t;delete k._t;});
+  Object.keys(corrections).forEach(id=>{if(!order.includes(id))order.push(id);});
+  let title=str(raw.title).replace(TAG,'').trim();const paras=[];
+  pages.forEach(p=>p.blocks.forEach(b=>{const t=b.cols.map(col=>col.map(c=>c.ch).join('')).join('');if(b.type==='title'){if(!title)title=t.trim();}else if(b.continued&&paras.length)paras[paras.length-1]+=t;else paras.push(t);}));
+  const sc=obj(raw.scores);const dr=asArr(sc.dimensions).map(obj);
+  const dimensions=DIMS.map((d,i)=>{const r=dr.find(x=>str(x.name).replace(/\s/g,'').slice(0,2)===d.name.slice(0,2))||dr[i]||{};const lv=Number(r.level);
+    return {name:d.name,desc:d.desc,level:lv?clamp(Math.round(lv),1,6):4,options:asArr(r.options).map(str).map(s=>s.trim()).filter(Boolean).slice(0,3)};});
+  const ov=Number(sc.overall),s100=Number(sc.score100);
+  return {key:extra.key||('e'+Date.now()),label:extra.label||title||'未命名作文',stage:extra.stage||'國小',grade:extra.grade||'',photos:extra.photos||null,
+    title,pages,corrections,order,goods,goodOrder,student:extra.student||'',dimensions,
+    overall:ov?clamp(Math.round(ov),1,6):Math.round(dimensions.reduce((a,d)=>a+d.level,0)/4),
+    score100:s100?clamp(Math.round(s100),0,100):null,
+    formatNote:str(raw.formatNote).trim(),note:str(raw.note).trim(),comment:str(raw.comment).trim(),paras};
+}
+
+function parseLoose(t=''){
+  try{return JSON.parse(t)}catch(e){}
+  const f=t.match(/```(?:json)?\s*([\s\S]*?)```/);if(f){try{return JSON.parse(f[1])}catch(e){}}
+  const a=t.indexOf('{'),b=t.lastIndexOf('}');if(a>=0&&b>a){try{return JSON.parse(t.slice(a,b+1))}catch(e){}}
+  return null;
+}
+
+function buildPrompt(grade,topic,n,lite){
+  const S=stageOf(grade);
+  const K=lite?{err:'4～8',good:'1～2',note:'12～18',opt:'，每句 30 字以內'}:{err:'6～14',good:'2～4',note:'16～26',opt:''};
+  return `你是一位擁有20年教學經驗的台灣${S}國語文老師，正在批改${grade?S+grade:S}學生的手寫作文。附圖共 ${n} 張，依序是第 1～${n} 頁。原稿是直書作文簿：每一行由上往下寫，行與行由右往左排。${topic?`題目：「${topic}」。`:''}
+
+【一、逐格轉錄】把每一頁「照原稿的格子」轉錄：
+- 每一個直行轉成一個字串，由上到下一格一個字；空格用全形空格「　」表示（段首空兩格就寫「　　」）。
+- 標點符號照學生寫的位置，各占一格。
+- 只轉錄學生的筆跡，忽略老師的紅筆。看不清楚的字寫出最可能的字。
+- 直行的順序由右往左；標題那一行也要轉錄，沒寫字的空白行不用輸出。
+- cellsPerColumn 是這本作文簿每一行的格數。
+- 同一段的連續直行放在同一個 block；新的一段（段首空兩格）開始新的 block。標題那行的 type 為 "title"。如果某頁開頭是延續上一頁的段落，該 block 設 "continued": true。
+
+【二、標出錯誤】找出錯別字、標點錯誤、語病（不通順的句子）與用詞不當，約 ${K.err} 處，挑最值得教的。在轉錄字串中用 [c1]…[/c1] 把要修改的原文包起來；標記可以跨行，跨行時直接在下一行繼續，到結束處再寫 [/c1]。
+- 錯別字：只包住錯的那個字。
+- 語病、用詞：包住整段要刪改的詞句，suggested 寫改好的詞句。
+- 缺少標點：包住缺標點位置前的那一個字，suggested 寫「那個字＋應補的標點」。
+- 多餘的字：包住多餘的字，suggested 為空字串。
+- 被包住的文字必須和 original 完全相同。
+
+【三、佳句】挑出 ${K.good} 句寫得特別好的句子，在轉錄字串中用 [g1]…[/g1] 包起來（可以跨行，裡面可以包含錯誤標記），並在 goods 寫一句說明好在哪裡。
+
+【四、眉批】每個段落 block 寫一則眉批（${K.note} 字），具體點出這一段的亮點或可以加強的地方，語氣溫暖。標題不用眉批；延續上一頁的段落可以不寫。
+
+【五、評分】依國中教育會考寫作測驗的四個向度，每項給 1～6 級分，並給全文參考級分（1～6）和百分制參考分數：
+1. 立意取材：能依據題目或寫作任務，適切地統整、運用材料，並能進一步闡述說明以凸顯主旨。
+2. 結構組織：文章結構完整，脈絡分明，且內容前後連貫。
+3. 遣詞造句：能精確使用語詞，並有效運用各種句型使文句流暢。
+4. 錯別字、格式與標點符號：幾乎沒有錯別字，以及格式、標點符號運用上的錯誤。
+評分要符合${grade?S+grade:S}學生的程度。每個向度再寫 2 句根據這篇實際內容的評語：第 1 句肯定亮點，第 2 句給具體建議，直接對學生說話${K.opt}。
+
+【六、總結評語】寫一段給學生的總結評語（${lite?'60～90':'100～150'} 字），直接對學生說話（用「你」）：先具體肯定亮點，再提出最重要的一到兩個改進方向，最後一句溫暖鼓勵；不要條列、不要列出錯字。
+
+一律使用台灣標準繁體中文與${S}教學慣用語（不可用質量、屏幕、視頻等大陸用語）。
+
+只回覆一個 JSON 物件，格式如下：
+{"title":"題目","pages":[{"cellsPerColumn":18,"blocks":[{"type":"title","columns":["　　　　一次難忘的挑[c1]站[/c1]"]},{"type":"para","note":"眉批","columns":["　　每個人在成長的過程中，都會遇","到許多…"]}]}],"corrections":[{"id":"c1","type":"錯別字","original":"站","suggested":"戰","reason":"給學生看的一句原因"}],"scores":{"overall":4,"score100":85,"dimensions":[{"name":"立意取材","level":4,"options":["肯定句","建議句"]},{"name":"結構組織","level":4,"options":["",""]},{"name":"遣詞造句","level":4,"options":["",""]},{"name":"錯別字、格式與標點符號","level":4,"options":["",""]}]},"goods":[{"id":"g1","text":"佳句原文","reason":"一句說明好在哪裡"}],"comment":"總結評語","formatNote":"格式提醒，沒有則空字串","note":"缺頁或沒寫完的說明，沒有則空字串"}
+pages 的數量要等於照片張數。`;
+}
+
+/* ===== 範例：自編的六年級作文 ===== */
+const SAMPLE_RAW={
+  title:'一次難忘的挑戰',
+  paragraphs:[
+    {text:'每個人在成長的過程中，都會遇到許多挑戰。[g1]有的像小石頭，輕輕一跨就過去了；有的卻像一座高山[/g1]，讓人[c1]忘[/c1]而生畏。對我來說，去年暑假的游泳檢定，就是那座讓我最難忘的高山。',
+     note:'用「小石頭」和「高山」作比喻開頭，生動又點題。'},
+    {text:'我從小就怕水，每次洗頭時水流到臉上，我都會緊張[c2]的[/c2]大叫。四年級開始上游泳課，同學們一個個像小魚一樣在水裡[c3]遊來遊去[/c3]，只有我緊緊抓著池邊，一步也不敢離開，心裡又羨慕又難過。',
+     note:'怕水的細節很真實，和「像小魚一樣」的同學形成對比。'},
+    {text:'檢定那天，我的心情[c4]非常很[/c4]緊張，站在跳台上，雙腳不停的發抖。教練在旁邊大聲的對我說[c5]加油你一定可以的[/c5]我深深吸了一口氣，閉上眼睛，[c6]蹤[/c6]身一跳。冰涼的水一下子包圍了我，我嗆了一口水，差點想要放棄，但是我想起爸爸常說的話：「不要在還沒開始前就認輸。」於是我用力划水，[g2]一下、兩下、三下……終於摸到了對岸的池邊[/g2]。',
+     note:'動作和心情寫得細膩，爸爸的話是轉折關鍵，很好！'},
+    {text:'當我從水裡抬起頭，聽見同學們的歡呼聲時，我興[c7]憤[/c7]得眼淚都流下來了。[c8]經過這次的經驗，讓我[/c8]明白[g3]害怕並不可怕，可怕的是因為害怕而不敢踏出第一步[/g3]。以後遇到困難，我也會[c9]在[/c9]接再厲，勇敢的面對每一座高[c10]山[/c10]',
+     note:'結尾呼應開頭的「高山」，「害怕並不可怕」是全文亮點。'},
+  ],
+  corrections:[
+    {id:'c1',type:'錯別字',original:'忘',suggested:'望',reason:'「望而生畏」是看到就害怕，「望」是看的意思，不是忘記的「忘」。'},
+    {id:'c2',type:'錯別字',original:'的',suggested:'得',reason:'說明緊張到什麼程度，要用「得」：緊張得大叫。'},
+    {id:'c3',type:'錯別字',original:'遊來遊去',suggested:'游來游去',reason:'在水裡活動用三點水的「游」；「遊」是遊玩、旅遊。'},
+    {id:'c4',type:'語病',original:'非常很',suggested:'非常',reason:'「非常」和「很」意思重複，留一個就好。'},
+    {id:'c5',type:'標點',original:'加油你一定可以的',suggested:'：「加油，你一定可以的！」',reason:'引用別人說的話要加冒號和引號，句中也要用標點斷開，讀起來才清楚。'},
+    {id:'c6',type:'錯別字',original:'蹤',suggested:'縱',reason:'「縱身一跳」的「縱」是用力向前或向上跳；「蹤」是蹤跡、腳印。'},
+    {id:'c7',type:'錯別字',original:'憤',suggested:'奮',reason:'「興奮」是心情激動高興；「憤」是生氣的意思。'},
+    {id:'c8',type:'語病',original:'經過這次的經驗，讓我',suggested:'這次的經驗讓我',reason:'用「經過……」開頭又接「讓我」，句子會少了主詞；直接說「這次的經驗讓我」就通順了。'},
+    {id:'c9',type:'錯別字',original:'在',suggested:'再',reason:'「再接再厲」的「再」是再一次的意思。'},
+    {id:'c10',type:'標點',original:'山',suggested:'山。',reason:'文章結束要加上句號。'},
+  ],
+  goods:[
+    {id:'g1',reason:'用「小石頭」和「高山」對比，把挑戰的大小寫得具體又生動。'},
+    {id:'g2',reason:'數著划水的次數，句子有節奏，緊張感一路升高。'},
+    {id:'g3',reason:'把心得濃縮成一句有力的話，是全文的主旨句。'},
+  ],
+  scores:{overall:4,score100:84,dimensions:[
+    {name:'立意取材',level:5,options:['用「小石頭」與「高山」的比喻開頭，緊扣「挑戰」的題旨，取材真實又有說服力。','可以多寫一點練游泳的過程，例如哪一次最想放棄，讓挑戰的難度更有層次。']},
+    {name:'結構組織',level:5,options:['從「怕水」寫到「檢定」再到「領悟」，脈絡清楚，首尾都用「高山」呼應。','第三段內容較多，可以把「跳下水」和「游到對岸」分成兩段，讀起來更有節奏。']},
+    {name:'遣詞造句',level:4,options:['「像小魚一樣」、「一下、兩下、三下……」等句子生動，讀者彷彿跟著你一起划水。','注意「非常很」這類重複的詞，以及「經過……讓我」少了主詞的句型。']},
+    {name:'錯別字、格式與標點符號',level:3,options:['段落開頭都有空兩格，格式正確，也懂得用引號引出爸爸的話。','全文有六個錯別字，像游／遊、再／在、得／的，寫完後記得再檢查一次。']},
+  ]},
+  formatNote:'段首空兩格的格式正確。教練說的話少了冒號與引號，文末也漏了句號。',
+  note:'這是自編的範例作文（六年級，三頁），示範批改後的樣子。免填 API Key 也能直接體驗匯出 PDF！',
+};
+
+/* ===== 版面幾何（畫面與 PDF 共用） ===== */
+const PAPER={paper:'#fdfdf8',grid:'#93c1a1',student:'#22346c',red:'#cc2229',muted:'#7e9a88'};
+const HAND_FONT='"LXGW WenKai TC","Noto Serif CJK TC","Kaiti TC","BiauKai","DFKai-SB",serif';
+const UI_FONT='"Noto Sans TC","Noto Sans CJK TC","PingFang TC","Microsoft JhengHei",sans-serif';
+const GAP=1.05;            // 行距（紅字欄）＝ 1.05 格寬
+const BAND=5.6;            // 眉批欄高度（格）
+function pageGeom(N,colsShown,C){
+  const G=C*GAP,P=C+G,padX=C*0.8,padT=C*0.5,B=C*BAND,padB=C*1.1;
+  const W=padX*2+colsShown*P,H=padT+B+N*C+padB,top=padT+B;
+  const slotR=i=>W-padX-i*P;
+  return {N,C,G,P,padX,padT,B,padB,W,H,top,slotR,cellL:i=>slotR(i)-P,gapL:i=>slotR(i)-G};
+}
+const fitC=(N,colsShown,w,h)=>clamp(Math.min(h/(N+0.5+BAND+1.1),w/(colsShown*(1+GAP)+1.6)),9,64);
+function segsOf(cols,key){
+  const segs={};
+  cols.forEach((col,ci)=>col.forEach((c,r)=>{const id=c[key];if(!id)return;const L=(segs[id]||=[]);const l=L[L.length-1];if(l&&l.col===ci&&l.r1===r-1)l.r1=r;else L.push({col:ci,r0:r,r1:r});}));
+  return segs;
+}
+const correctionKind=c=>c.suggested===''?'strike':(c.original&&c.suggested.startsWith(c.original)&&c.suggested.length>c.original.length)?'insert':/錯別|錯字|別字|標點/.test(c.type)?'box':'strike';
+function frameItems(it,g,colsShown){
+  it.push({t:'rect',x:g.padX-g.C*0.3,y:g.padT,w:g.W-2*g.padX+g.C*0.6,h:g.B-g.C*0.3,stroke:'grid',sw:1});
+  it.push({t:'rect',x:g.padX-g.C*0.3,y:g.top-g.C*0.1,w:g.W-2*g.padX+g.C*0.6,h:g.N*g.C+g.C*0.2,stroke:'grid',sw:1.5});
+  for(let i=0;i<colsShown;i++)it.push({t:'gridcol',x:g.cellL(i),y:g.top,w:g.C,h:g.N*g.C,rows:g.N,C:g.C});
+}
+function layoutEssay(doc,page,pi,total,colsShown,C,o){
+  o=o||{};
+  const g=pageGeom(page.N,colsShown,C),N=g.N,top=g.top,it=[];
+  frameItems(it,g,colsShown);
+  const cols=[],blockStart=[];
+  page.blocks.forEach((b,bi)=>{blockStart[bi]=cols.length;b.cols.forEach(cells=>cols.push(cells));});
+  cols.forEach((col,ci)=>col.forEach((c,r)=>{if(c.ch)it.push({t:'glyph',x:g.cellL(ci),y:top+r*C,s:C,ch:VERT[c.ch]||c.ch,color:'student'});}));
+  if(o.showRed){
+    let prevLeft=Infinity;
+    page.blocks.forEach((b,bi)=>{
+      const txt=(o.notes||{})[`${pi}-${bi}`]??b.note;if(b.type!=='para'||!txt)return;
+      const fs=C*0.56,per=Math.max(4,Math.floor((g.B-C*0.7)/fs)),pitch=fs*1.3,cs=chars(txt),chunks=[];
+      for(let i=0;i<cs.length;i+=per)chunks.push(cs.slice(i,i+per).join(''));
+      const w=chunks.length*pitch,right=Math.min(g.slotR(blockStart[bi])-C*0.1,prevLeft-C*0.35),left=Math.max(g.padX*0.4,right-w);prevLeft=left;
+      chunks.forEach((s,k)=>it.push({t:'vtext',x:left+w-(k+1)*pitch+(pitch-fs)/2,y:g.padT+C*0.3,fs,text:s,color:'red'}));
+    });
+    Object.values(segsOf(cols,'gid')).forEach(L=>L.forEach(s=>it.push({t:'wave',x:g.cellL(s.col)-C*0.17,y:top+s.r0*C+C*0.12,h:(s.r1-s.r0+1)*C-C*0.24,amp:C*0.075,wl:C*0.45,sw:Math.max(1.4,C*0.05)})));
+  }
+  Object.entries(segsOf(cols,'cid')).forEach(([cid,L])=>{
+    const c=doc.corrections[cid];if(!c)return;
+    const on=o.showRed&&!(o.ignored||{})[cid],sel=o.selected===cid,kind=correctionKind(c),sw=Math.max(1.5,C*0.06);
+    L.forEach(s=>{
+      const x=g.cellL(s.col),y=top+s.r0*C,h=(s.r1-s.r0+1)*C;
+      if(sel)it.push({t:'hl',x:g.cellL(s.col)+1,y,w:g.P-2,h});
+      if(on&&kind==='box')it.push({t:'rect',x:x+C*0.07,y:y+C*0.07,w:C*0.86,h:h-C*0.14,stroke:'red',sw,r:C*0.22});
+      if(on&&kind==='strike')[0.37,0.63].forEach(f=>it.push({t:'line',x1:x+C*f,y1:y+C*0.1,x2:x+C*f,y2:y+h-C*0.1,stroke:'red',sw}));
+      if(o.showRed)it.push({t:'hit',x:g.cellL(s.col),y,w:g.P,h,cid,label:`${c.type}：${c.original} 改為 ${c.suggested||'刪除'}`});
+    });
+    if(!on)return;
+    let col,y0,txt;
+    if(kind==='insert'){
+      const s=L[L.length-1];col=s.col;const yb=top+(s.r1+1)*C;
+      txt=chars(c.suggested).slice(chars(c.original).length).join('');y0=yb+C*0.14;
+      it.push({t:'caret',x:g.cellL(col)+C*1.06,y:yb-C*0.2,w:C*0.32,h:C*0.4,sw});
+    }else{
+      if(c.page!==pi)return;
+      const need=chars(c.suggested).length*C*0.55;
+      const s=L.find(x=>(N-x.r0)*C>=need)||L.reduce((m,x)=>(N-x.r0)>(N-m.r0)?x:m,L[0]);
+      col=s.col;y0=top+s.r0*C+C*0.06;txt=c.suggested;
+    }
+    if(!txt)return;
+    const n=chars(txt).length,room=top+N*C+g.padB*0.85-y0,areaL=g.gapL(col)+C*0.06,areaW=g.G-C*0.42,fs=clamp(room/n,C*0.3,Math.min(C*0.7,areaW));
+    it.push({t:'vtext',x:areaL+(areaW-fs)/2,y:y0,fs,text:txt,color:'red',bold:true});
+  });
+  it.push({t:'label',cx:g.W/2,y:g.H-g.padB*0.55,fs:Math.max(10,C*0.34),text:`第 ${pi+1} 頁　共 ${total} 頁`,color:'muted'});
+  return {W:g.W,H:g.H,C,items:it};
+}
+/* 錯字訂正頁：每行最上面是正確的字，下面空格讓學生練寫 */
+function layoutPractice(list,N,colsShown,C,label){
+  const g=pageGeom(N,colsShown,C),it=[];
+  frameItems(it,g,colsShown);
+  const fs=C*0.5;
+  it.push({t:'vtext',x:g.padX-C*0.1,y:g.padT+C*0.35,fs:C*0.46,text:'每字寫三遍',color:'red'});
+  list.forEach((w,i)=>{
+    chars(w.word).slice(0,N).forEach((ch,r)=>it.push({t:'glyph',x:g.cellL(i),y:g.top+r*C,s:C,ch,color:'red'}));
+    it.push({t:'vtext',x:g.cellL(i)+(C-fs)/2,y:g.padT+C*0.35,fs,text:`原寫${w.orig}`,color:'muted'});
+  });
+  it.push({t:'label',cx:g.W/2,y:g.H-g.padB*0.55,fs:Math.max(10,C*0.34),text:label,color:'muted'});
+  return {W:g.W,H:g.H,C,items:it};
+}
+function wavePts(it){
+  const pts=[],steps=Math.max(8,Math.ceil(it.h/(it.wl/8)));
+  for(let i=0;i<=steps;i++){const d=it.h*i/steps;pts.push([it.x+it.amp*Math.sin(2*Math.PI*d/it.wl),it.y+d]);}
+  return pts;
+}
+/* 把版面畫到 canvas（PDF 用） */
+function drawItems(ctx,L,ox,oy){
+  ctx.save();ctx.translate(ox,oy);
+  ctx.fillStyle=PAPER.paper;ctx.fillRect(0,0,L.W,L.H);
+  ctx.lineCap='round';ctx.lineJoin='round';
+  for(const it of L.items){
+    const col=PAPER[it.color||it.stroke]||PAPER.red;
+    if(it.t==='rect'){ctx.strokeStyle=col;ctx.lineWidth=it.sw;ctx.beginPath();if(it.r&&ctx.roundRect)ctx.roundRect(it.x,it.y,it.w,it.h,it.r);else ctx.rect(it.x,it.y,it.w,it.h);ctx.stroke();}
+    else if(it.t==='gridcol'){ctx.strokeStyle=PAPER.grid;ctx.lineWidth=1;ctx.strokeRect(it.x,it.y,it.w,it.h);ctx.beginPath();for(let r=1;r<it.rows;r++){ctx.moveTo(it.x,it.y+r*it.C);ctx.lineTo(it.x+it.w,it.y+r*it.C);}ctx.stroke();}
+    else if(it.t==='glyph'){ctx.fillStyle=col;ctx.font=`${it.s*0.72}px ${HAND_FONT}`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(it.ch,it.x+it.s/2,it.y+it.s/2);}
+    else if(it.t==='line'){ctx.strokeStyle=col;ctx.lineWidth=it.sw;ctx.beginPath();ctx.moveTo(it.x1,it.y1);ctx.lineTo(it.x2,it.y2);ctx.stroke();}
+    else if(it.t==='vtext'){ctx.fillStyle=col;ctx.font=`${it.bold?'700 ':''}${it.fs}px ${HAND_FONT}`;ctx.textAlign='center';ctx.textBaseline='middle';chars(toVert(it.text)).forEach((ch,i)=>ctx.fillText(ch,it.x+it.fs/2,it.y+i*it.fs+it.fs/2));}
+    else if(it.t==='caret'){ctx.strokeStyle=PAPER.red;ctx.lineWidth=it.sw;ctx.beginPath();ctx.moveTo(it.x+it.w,it.y);ctx.lineTo(it.x,it.y+it.h/2);ctx.lineTo(it.x+it.w,it.y+it.h);ctx.stroke();}
+    else if(it.t==='wave'){ctx.strokeStyle=PAPER.red;ctx.lineWidth=it.sw;ctx.beginPath();wavePts(it).forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();}
+    else if(it.t==='label'){ctx.fillStyle=col;ctx.font=`${it.fs}px ${UI_FONT}`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(it.text,it.cx,it.y);}
+  }
+  ctx.restore();
+}
+</script>
+<script type="text/babel" data-presets="react">
+const {useState,useRef,useEffect,useMemo} = React;
+const LR = window.LucideReact || {};
+const I = n => LR[n] || (()=>null);
+const Upload=I('Upload'),ImageIcon=I('Image'),X=I('X'),Loader=I('Loader2'),History=I('History'),Square=I('Square'),Sparkles=I('Sparkles'),
+  CheckCheck=I('CheckCheck'),Undo2=I('Undo2'),Copy=I('Copy'),PenTool=I('PenTool'),ChevL=I('ChevronLeft'),ChevR=I('ChevronRight'),
+  Eye=I('Eye'),EyeOff=I('EyeOff'),Award=I('Award'),ListChecks=I('ListChecks'),FileImage=I('FileImage'),PenLine=I('PenLine'),
+  FileDown=I('FileDown'),ArrowRight=I('ArrowRight'),Check=I('Check'),Key=I('Key'),Settings=I('Settings'),RefreshCw=I('RefreshCw');
+
+const ERR={
+  missing_api_key:'尚未設定 Gemini API Key，請先點右上角「Gemini 設定」填入。',
+  invalid_api_key:'Gemini API Key 無效或權限不足，請檢查金鑰是否正確。',
+  model_not_found:'找不到指定的 Gemini 模型，請開啟「Gemini 設定」點「測試並載入可用模型」重新選擇。',
+  rate_limited:'已達 Gemini API 頻率或額度上限，請稍候再試，或開啟「省額度模式」。',
+  overloaded:'Gemini 伺服器目前尖峰忙碌，已自動重試並切換備援仍繁忙，請稍候 10～30 秒再試。',
+  invalid_json:'AI 回覆格式不完整，請再試一次。',
+  refused:'這張照片被安全機制阻擋而無法分析，請確認照片清楚或換一張重試。',
+  empty_completion:'AI 沒有辨識出作文內容，請確認照片清楚後再試一次。',
+  truncated:'作文太長，AI 回覆被截斷。請一次上傳少一頁再試。',
+  invalid_request:'請求或照片格式有誤，請檢查圖片與模型設定後再試。',
+  prompt_too_large:'照片太多或太大，請減少頁數再試。',
+  network_error:'無法連線到 Gemini API，請確認網路狀態後再試。',
+  api_error:'Gemini API 暫時發生錯誤，請稍後再試。',
+};
+const ls={
+  get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},
+  set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){console.warn('localStorage 寫入失敗（可能空間已滿）',k,e);}},
+  del(k){try{localStorage.removeItem(k);}catch(e){}}
+};
+const typeTone=t=>/錯別|錯字|別字/.test(t)?'錯別字':/標點/.test(t)?'標點':/語病|句/.test(t)?'語病':/用詞|詞/.test(t)?'用詞':t;
+const isTypo=c=>/錯別|錯字|別字/.test(c.type);
+const CSSC={grid:'var(--grid)',student:'var(--student)',red:'var(--red-ink)',muted:'var(--paper-muted)'};
+
+/* ===== PDF：在瀏覽器裡把每一頁轉成圖片 ===== */
+const PDFJS='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+let pdfjsP=null;
+const loadPdfJs=()=>pdfjsP||(pdfjsP=new Promise((res,rej)=>{
+  const add=src=>new Promise((r,j)=>{const s=document.createElement('script');s.src=src;s.onload=r;s.onerror=()=>j(new Error('load '+src));document.head.appendChild(s);});
+  add(PDFJS+'pdf.worker.min.js').then(()=>add(PDFJS+'pdf.min.js')).then(()=>{const L=window.pdfjsLib;if(!L)throw new Error('pdfjsLib missing');L.GlobalWorkerOptions.workerSrc=PDFJS+'pdf.worker.min.js';res(L);})
+    .catch(e=>{pdfjsP=null;rej(e);});}));
+async function renderPdfPage(pdf,i,maxSide,q){
+  const pg=await pdf.getPage(i);const v0=pg.getViewport({scale:1});const v=pg.getViewport({scale:maxSide/Math.max(v0.width,v0.height)});
+  const c=document.createElement('canvas');c.width=Math.round(v.width);c.height=Math.round(v.height);
+  const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);
+  await pg.render({canvasContext:x,viewport:v}).promise;
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',q));pg.cleanup();return blob;
+}
+/* 照片統一處理：轉正、縮到長邊 2000px、存成 JPG（HEIC、超大照片都能用） */
+const isImg=f=>/^image\//.test(f.type||'')||/\.(heic|heif|jpe?g|png|webp|gif|bmp)$/i.test(f.name||'');
+async function normalizeImage(file){
+  let src,w,h,cleanup=()=>{};
+  try{src=await createImageBitmap(file,{imageOrientation:'from-image'});w=src.width;h=src.height;cleanup=()=>src.close&&src.close();}
+  catch(e){
+    const u=URL.createObjectURL(file);const img=new Image();img.src=u;
+    try{await img.decode();}catch(e2){URL.revokeObjectURL(u);throw new Error('decode');}
+    src=img;w=img.naturalWidth;h=img.naturalHeight;cleanup=()=>URL.revokeObjectURL(u);
+  }
+  const k=Math.min(1,2000/Math.max(w,h));const c=document.createElement('canvas');c.width=Math.round(w*k);c.height=Math.round(h*k);
+  const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(src,0,0,c.width,c.height);cleanup();
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',0.88));
+  if(!blob)throw new Error('encode');
+  return Object.assign(blob,{url:URL.createObjectURL(blob),origName:file.name||''});
+}
+const isPdf=f=>f.type==='application/pdf'||/\.pdf$/i.test(f.name||'');
+const revokeUrls=list=>(list||[]).forEach(u=>{try{if(typeof u==='string'&&u.startsWith('blob:'))URL.revokeObjectURL(u);}catch(e){}});
+
+function useSize(ref){
+  const [s,setS]=useState({w:0,h:0});
+  useEffect(()=>{const el=ref.current;if(!el)return;const ro=new ResizeObserver(([e])=>setS({w:e.contentRect.width,h:e.contentRect.height}));ro.observe(el);return()=>ro.disconnect();},[]);
+  return s;
+}
+
+/* ===== 把版面畫成網頁元素 ===== */
+function Sheet({L,selected,onSelect}){
+  const rank=t=>t==='hl'?0:t==='hit'?2:1;
+  const items=[...L.items].sort((a,b)=>rank(a.t)-rank(b.t));
+  return (
+    <div className="relative sheet" style={{width:L.W,height:L.H}}>
+      {items.map((it,i)=>{
+        const c=CSSC[it.color||it.stroke]||'var(--red-ink)';
+        switch(it.t){
+          case 'rect':return <div key={i} className={`absolute pointer-events-none ${it.stroke==='red'?'ink':''}`} style={{left:it.x,top:it.y,width:it.w,height:it.h,border:`${it.sw}px solid ${c}`,borderRadius:it.r||0}}/>;
+          case 'gridcol':return <div key={i} className="absolute" style={{left:it.x,top:it.y,width:it.w,height:it.h,borderLeft:'1px solid var(--grid)',borderRight:'1px solid var(--grid)',
+            backgroundImage:`repeating-linear-gradient(to bottom, transparent 0 ${it.C-1}px, var(--grid) ${it.C-1}px ${it.C}px)`}}/>;
+          case 'glyph':return <div key={i} className="absolute flex items-center justify-center hand" style={{left:it.x,top:it.y,width:it.s,height:it.s,fontSize:it.s*0.72,lineHeight:1,color:c}}>{it.ch}</div>;
+          case 'line':return <div key={i} className="absolute pointer-events-none ink" style={{left:it.x1-it.sw/2,top:it.y1,height:it.y2-it.y1,borderLeft:`${it.sw}px solid ${c}`}}/>;
+          case 'vtext':return <div key={i} className="absolute pointer-events-none hand vt ink" style={{left:it.x,top:it.y,fontSize:it.fs,lineHeight:1,color:c,whiteSpace:'nowrap',fontWeight:it.bold?700:400}}>{toVert(it.text)}</div>;
+          case 'caret':return <svg key={i} className="absolute pointer-events-none overflow-visible ink" style={{left:it.x,top:it.y,width:it.w,height:it.h}} viewBox={`0 0 ${it.w} ${it.h}`}>
+            <polyline points={`${it.w},0 0,${it.h/2} ${it.w},${it.h}`} fill="none" stroke="var(--red-ink)" strokeWidth={it.sw} strokeLinecap="round" strokeLinejoin="round"/></svg>;
+          case 'wave':{const pts=wavePts(it),x0=it.x-it.amp-it.sw;return <svg key={i} className="absolute pointer-events-none overflow-visible ink" style={{left:x0,top:it.y,width:it.amp*2+it.sw*2,height:it.h}}>
+            <polyline points={pts.map(([x,y])=>`${x-x0},${y-it.y}`).join(' ')} fill="none" stroke="var(--red-ink)" strokeWidth={it.sw} strokeLinecap="round" strokeLinejoin="round"/></svg>;}
+          case 'label':return <div key={i} className="absolute left-0 right-0 text-center tnum" style={{top:it.y-it.fs*0.7,fontSize:it.fs,color:c}}>{it.text}</div>;
+          case 'hl':return <div key={i} className="absolute rounded-md pointer-events-none" style={{left:it.x,top:it.y,width:it.w,height:it.h,background:'var(--red-wash)',outline:'2px dashed var(--red-ink)',outlineOffset:1}}/>;
+          case 'hit':return <button key={i} type="button" onClick={()=>onSelect(selected===it.cid?null:it.cid)} aria-label={it.label}
+            className="absolute rounded-md hover:bg-[color:var(--red-wash)]" style={{left:it.x,top:it.y,width:it.w,height:it.h}}/>;
+          default:return null;
+        }})}
+    </div>);
+}
+
+/* ===== PDF：A4 橫式，每頁畫成圖片 ===== */
+const PW=1754,PH=1240,MX=80,TOP=128,BOT=PH-84;
+function wrapLines(ctx,text,maxW){
+  const NOHEAD='」』，。、；：！？）〉》…—)';const out=[];String(text||'').split('\n').forEach(par=>{let line='';for(const ch of chars(par)){if(ctx.measureText(line+ch).width>maxW&&line&&!NOHEAD.includes(ch)){out.push(line);line=ch;}else line+=ch;}out.push(line);});
+  return out;
+}
+function newCanvas(){const c=document.createElement('canvas');c.width=PW;c.height=PH;const x=c.getContext('2d');x.fillStyle='#ffffff';x.fillRect(0,0,PW,PH);x.textBaseline='top';return [c,x];}
+function pageHeader(ctx,left,right){
+  ctx.fillStyle='#5b6a61';ctx.font=`26px ${UI_FONT}`;ctx.textAlign='left';ctx.textBaseline='top';ctx.fillText(left,MX,46);
+  ctx.textAlign='right';ctx.fillText(right,PW-MX,46);ctx.textAlign='left';
+  ctx.strokeStyle='#d2dad4';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(MX,92);ctx.lineTo(PW-MX,92);ctx.stroke();
+}
+function footers(pages){pages.forEach((p,i)=>{const x=p.getContext('2d');x.fillStyle='#9aaba1';x.font=`22px ${UI_FONT}`;x.textAlign='center';x.textBaseline='top';x.fillText(`AI 助教批閱工作站・Ray's Classroom Lab（Gemini 獨立版）`,PW/2,PH-56);});}
+/* 可分欄的文字流：寫滿一欄換下一欄，兩欄寫滿換頁 */
+function makeFlow(head,right,cols){
+  const pages=[];let ctx,y,col;const gap=70,colW=(PW-MX*2-gap*(cols-1))/cols;
+  const f={colW,get ctx(){return ctx},get y(){return y},set y(v){y=v},get x(){return MX+col*(colW+gap)},pages};
+  f.start=()=>{const [c,x]=newCanvas();ctx=x;pages.push(c);pageHeader(ctx,head,right);col=0;y=TOP;};
+  f.nextCol=()=>{if(col<cols-1){col++;y=TOP;}else f.start();};
+  f.ensure=h=>{if(y+h>BOT)f.nextCol();};
+  f.para=(t,font,color,lh,indent=0)=>{ctx.font=font;wrapLines(ctx,t,colW-indent).forEach(l=>{f.ensure(lh);ctx.font=font;ctx.fillStyle=color;ctx.textBaseline='top';ctx.textAlign='left';ctx.fillText(l,f.x+indent,y);y+=lh;});};
+  f.heading=t=>{f.ensure(130);y+=14;ctx.fillStyle='#2b6a4b';ctx.fillRect(f.x,y+6,8,30);ctx.font=`700 32px ${UI_FONT}`;ctx.fillStyle='#1b2620';ctx.textAlign='left';ctx.fillText(t,f.x+22,y);y+=56;};
+  f.start();return f;
+}
+function summaryPages(info){
+  const f=makeFlow(info.head,'批改總評',1),W=f.colW;let ctx=f.ctx;
+  ctx.font=`700 50px ${HAND_FONT}`;ctx.fillStyle='#1b2620';ctx.fillText(`〈${info.title||'未訂題目'}〉`,f.x,f.y);f.y+=74;
+  f.para(info.meta,`26px ${UI_FONT}`,'#5b6a61',38);f.y+=16;
+  ctx=f.ctx;const y0=f.y;
+  ctx.fillStyle='#e0eee5';ctx.beginPath();ctx.roundRect?ctx.roundRect(f.x,y0,W,140,18):ctx.rect(f.x,y0,W,140);ctx.fill();
+  ctx.fillStyle='#2b6a4b';ctx.font=`700 92px ${UI_FONT}`;ctx.fillText(String(info.overall),f.x+36,y0+22);
+  const ow=ctx.measureText(String(info.overall)).width;ctx.font=`30px ${UI_FONT}`;ctx.fillText('級分（1～6）',f.x+46+ow,y0+76);
+  if(info.score100!==''&&info.score100!=null){ctx.textAlign='right';ctx.font=`700 60px ${UI_FONT}`;ctx.fillText(`${info.score100} 分`,f.x+W-36,y0+40);ctx.textAlign='left';}
+  f.y=y0+170;
+  f.heading('四向度評分');
+  info.dims.forEach(d=>{
+    f.ensure(110);ctx=f.ctx;const y=f.y;ctx.font=`700 28px ${UI_FONT}`;ctx.fillStyle='#1b2620';ctx.fillText(d.name,f.x,y);
+    for(let k=0;k<6;k++){ctx.fillStyle=k<d.level?'#2b6a4b':'#dfe6e1';ctx.fillRect(f.x+W-6*42+k*42,y+2,34,28);}
+    ctx.font=`700 26px ${UI_FONT}`;ctx.fillStyle='#2b6a4b';ctx.textAlign='right';ctx.fillText(`${d.level}／6`,f.x+W-6*42-14,y+3);ctx.textAlign='left';
+    f.y=y+42;f.para(d.desc,`22px ${UI_FONT}`,'#5b6a61',33);f.y+=14;
+  });
+  if(info.comment.trim()){f.heading('老師的話');f.para(info.comment,`32px ${HAND_FONT}`,'#cc2229',50);f.y+=8;}
+  if(info.goods.length){f.heading('佳句');info.goods.forEach(g=>{f.para('「'+g.text+'」',`30px ${HAND_FONT}`,'#22346c',44);if(g.reason)f.para(g.reason,`22px ${UI_FONT}`,'#5b6a61',33,22);f.y+=10;});}
+  if(info.fixes.length){f.heading('修正一覽');info.fixes.forEach(x=>{f.para(`${x.type}　${x.original} → ${x.suggested||'（刪除）'}　（第 ${x.page} 頁）`,`26px ${UI_FONT}`,'#1b2620',38);if(x.reason)f.para(x.reason,`22px ${UI_FONT}`,'#5b6a61',33,22);f.y+=8;});}
+  if(info.formatNote){f.heading('格式提醒');f.para(info.formatNote,`24px ${UI_FONT}`,'#1b2620',36);}
+  footers(f.pages);return f.pages;
+}
+/* 作文頁：一張橫式放兩頁，像攤開的作文簿；第一頁在右、第二頁在左 */
+function sheetPage(Ls,head,right){
+  const [c,ctx]=newCanvas();pageHeader(ctx,head,right);
+  const gap=56,n=Ls.length,availH=BOT-TOP,availW=(PW-MX*2-gap*(n-1))/n;
+  const s=Math.min(...Ls.map(L=>Math.min(availW/L.W,availH/L.H)));
+  const totalW=Ls.reduce((a,L)=>a+L.W*s,0)+gap*(n-1);
+  let xr=(PW+totalW)/2;
+  Ls.forEach(L=>{
+    const w=L.W*s,h=L.H*s,x0=xr-w,y0=TOP+(availH-h)/2;xr=x0-gap;
+    ctx.save();ctx.translate(x0,y0);ctx.scale(s,s);
+    ctx.shadowColor='rgba(0,0,0,.12)';ctx.shadowBlur=10/s;ctx.fillStyle=PAPER.paper;ctx.fillRect(0,0,L.W,L.H);ctx.shadowColor='transparent';
+    ctx.strokeStyle='#cfd8d1';ctx.lineWidth=1/s;ctx.strokeRect(0,0,L.W,L.H);
+    drawItems(ctx,L,0,0);ctx.restore();
+  });
+  return c;
+}
+
+/* ===== 共用：一篇作文的頁面、老師的修改、PDF 畫面 ===== */
+function docSheetsFor(doc,ignored){
+  const ids=doc.order,C_=doc.corrections;
+  const colsShown=Math.max(8,...doc.pages.map(p=>p.blocks.reduce((a,b)=>a+b.cols.length,0)));
+  const N0=doc.pages[0]?.N||18;
+  const seen=new Set(),typos=[];
+  ids.forEach(id=>{const c=C_[id];if(!isTypo(c)||ignored[id]||!c.suggested||seen.has(c.suggested))return;seen.add(c.suggested);typos.push({word:c.suggested,orig:c.original});});
+  const sheets=doc.pages.map((p,i)=>({kind:'essay',page:p,i}));
+  for(let i=0;i<typos.length;i+=colsShown)sheets.push({kind:'practice',list:typos.slice(i,i+colsShown)});
+  const layoutFor=(sh,C,opts)=>sh.kind==='essay'?layoutEssay(doc,sh.page,sh.i,doc.pages.length,colsShown,C,opts):layoutPractice(sh.list,N0,colsShown,C,`錯字訂正（${sh.list.length} 個）`);
+  return {colsShown,N0,typos,sheets,layoutFor};
+}
+function docEdits(doc){
+  const s=ls.get('gradeEdits:'+doc.key,{});
+  return {ignored:s.ignored||{},levels:s.levels||doc.dimensions.map(d=>d.level),overall:s.overall??doc.overall,score100:s.score100??doc.score100??'',
+    notes:s.notes||{},text:s.text??doc.comment??'',student:s.student??doc.student??'',done:!!s.done};
+}
+const safeName=s=>String(s||'').replace(/[\\/:*?"<>|\s]+/g,'').slice(0,30);
+async function docCanvases(doc,e,perSheet){
+  const {sheets,typos,layoutFor}=docSheetsFor(doc,e.ignored);
+  const S=doc.stage||'國小',ids=doc.order,C_=doc.corrections;
+  const goods=doc.goodOrder.map(g=>doc.goods[g]);
+  const fixes=ids.filter(i=>!e.ignored[i]).map(i=>({...C_[i],page:C_[i].page!=null?C_[i].page+1:'—'}));
+  const handText=doc.title+doc.paras.join('')+Object.values(e.notes).join('')+doc.pages.flatMap(p=>p.blocks.map(b=>b.note)).join('')+fixes.map(f=>f.suggested+f.original).join('')+typos.map(t=>t.word+t.orig).join('')+e.text+goods.map(g=>g.text).join('')+'原寫每字寫三遍〈〉「」';
+  const uiText=doc.dimensions.map(d=>d.name+d.desc).join('')+fixes.map(f=>f.type+f.reason).join('')+goods.map(g=>g.reason).join('')+doc.formatNote+e.student+doc.grade+doc.stage+'批改總評級分四向度評分老師的話佳句修正一覽格式提醒第頁共錯字訂正個作文學生年級日期分刪除AI助教批閱工作站Ray\'sClassroomLabGemini獨立版0123456789／（）～・';
+  await Promise.all([document.fonts.load(`40px "LXGW WenKai TC"`,handText+toVert(handText)),document.fonts.load(`700 40px "LXGW WenKai TC"`,handText+toVert(handText)),
+    document.fonts.load(`26px "Noto Sans TC"`,uiText),document.fonts.load(`700 26px "Noto Sans TC"`,uiText)]).catch(()=>{});
+  const date=new Date().toLocaleDateString('zh-TW');
+  const head=`${e.student?e.student+'　':''}〈${doc.title||'未訂題目'}〉　${date}`;
+  /* 順序：作文稿（含眉批、紅筆）→ 總評與評語 → 錯字訂正頁 */
+  const name=sh=>sh.kind==='essay'?`作文第 ${sh.i+1} 頁`:'錯字訂正';
+  const render=list=>{const r=[];for(let k=0;k<list.length;k+=perSheet){const grp=list.slice(k,k+perSheet);
+    r.push(sheetPage(grp.map(sh=>layoutFor(sh,40,{showRed:true,ignored:e.ignored,selected:null,notes:e.notes})),head,grp.map(name).join('・')));}return r;};
+  return [
+    ...render(sheets.filter(sh=>sh.kind==='essay')),
+    ...summaryPages({title:doc.title,head,meta:[e.student&&`學生：${e.student}`,doc.grade&&`年級：${S}${doc.grade}`,`批改日期：${date}`].filter(Boolean).join('　'),
+      overall:e.overall,score100:e.score100,dims:doc.dimensions.map((d,i)=>({...d,level:e.levels[i]})),comment:e.text,goods,fixes,formatNote:doc.formatNote}),
+    ...render(sheets.filter(sh=>sh.kind==='practice')),
+  ];
+}
+
+/* ===== Gemini API 設定視窗 ===== */
+function SettingsModal({cfg,onSave,onClose}){
+  const [apiKey,setApiKey]=useState(cfg.apiKey||'');
+  const [standardModel,setStandardModel]=useState(cfg.standardModel||DEFAULT_GEMINI_CFG.standardModel);
+  const [liteModel,setLiteModel]=useState(cfg.liteModel||DEFAULT_GEMINI_CFG.liteModel);
+  const [maxPages,setMaxPages]=useState(cfg.maxPages||DEFAULT_GEMINI_CFG.maxPages);
+  const [showKey,setShowKey]=useState(false);
+  const [models,setModels]=useState(PRESET_MODELS);
+  const [testing,setTesting]=useState(false);
+  const [status,setStatus]=useState(null);
+
+  const testAndFetch=async()=>{
+    setTesting(true);setStatus(null);
+    try{
+      const fetched=await listGeminiModels(apiKey);
+      if(fetched.length){
+        const merged=[...fetched];
+        PRESET_MODELS.forEach(pm=>{if(!merged.some(x=>x.id===pm.id))merged.push(pm);});
+        setModels(merged);
+        if(!fetched.some(x=>x.id===standardModel)||isLegacyModel(standardModel)){
+          const pref=fetched.find(x=>/^gemini-4-hydrogen$/i.test(x.id))||fetched.find(x=>/^gemini-4-/i.test(x.id))||fetched.find(x=>/^gemini-3\.8-flash/i.test(x.id))||fetched[0];
+          if(pref)setStandardModel(pref.id);
+        }
+        if(!fetched.some(x=>x.id===liteModel)||isLegacyModel(liteModel)){
+          const pref=fetched.find(x=>/^gemini-3\.5-flash-lite$/i.test(x.id))||fetched.find(x=>/flash-lite/i.test(x.id))||fetched.find(x=>/^gemini-4-hydrogen$/i.test(x.id))||fetched[0];
+          if(pref)setLiteModel(pref.id);
+        }
+      }
+      setStatus({ok:true,msg:`連線成功！此金鑰可使用 ${fetched.length} 個新版 Gemini 模型（已自動排除停用的舊版 2.5 模型）。`});
+    }catch(e){
+      setStatus({ok:false,msg:(ERR[e?.code]||'連線測試失敗。')+(e?.message?`（${String(e.message).slice(0,80)}）`:'')});
+    }finally{setTesting(false);}
+  };
+
+  const handleSave=()=>{
+    onSave(normalizeGeminiCfg({
+      apiKey:apiKey.trim(),
+      standardModel:standardModel.trim()||DEFAULT_GEMINI_CFG.standardModel,
+      liteModel:liteModel.trim()||DEFAULT_GEMINI_CFG.liteModel,
+      maxPages:clamp(Number(maxPages)||6,1,10)
+    }));
+    onClose();
+  };
+
+  const stdInList=models.some(m=>m.id===standardModel);
+  const liteInList=models.some(m=>m.id===liteModel);
+
+  return (
+    <div className="fixed inset-0 z-30 flex items-center justify-center p-4" style={{background:'color-mix(in srgb, var(--fg) 40%, transparent)'}} onClick={e=>{if(e.target===e.currentTarget)onClose();}}>
+      <div role="dialog" aria-modal="true" aria-label="Gemini API 設定" className="bg-panel rounded-2xl border border-line w-full max-w-xl max-h-full overflow-y-auto p-5 flex flex-col gap-4">
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold text-lg flex items-center gap-2"><Key size={18} className="text-accent"/>Gemini API 設定</h2>
+          <button onClick={onClose} aria-label="關閉" className="w-9 h-9 rounded-lg flex items-center justify-center text-muted"><X size={18}/></button>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-sm">
+            <label htmlFor="g-key" className="font-bold">Gemini API Key</label>
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" className="text-xs text-accent underline">前往 Google AI Studio 取得金鑰 ↗</a>
+          </div>
+          <div className="flex gap-2">
+            <input id="g-key" type={showKey?'text':'password'} value={apiKey} onChange={e=>setApiKey(e.target.value)}
+              placeholder="貼上 AIzaSy... 開頭的金鑰" className="flex-1 min-w-0 rounded-lg border border-line bg-bg px-3 py-2 text-sm font-mono"/>
+            <button type="button" onClick={()=>setShowKey(v=>!v)} aria-label={showKey?'隱藏金鑰':'顯示金鑰'}
+              className="shrink-0 flex items-center gap-1 px-3 py-2 rounded-lg border border-line text-muted text-sm">{showKey?<EyeOff size={15}/>:<Eye size={15}/>}{showKey?'隱藏':'顯示'}</button>
+          </div>
+          <p className="text-xs text-muted leading-relaxed">金鑰只儲存在這台裝置的瀏覽器（localStorage），批改時直接從瀏覽器連線至 Google Gemini API，不會經過任何第三方伺服器。</p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={testAndFetch} disabled={!apiKey.trim()||testing}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-accent text-accent text-sm font-bold disabled:opacity-40">
+            {testing?<Loader size={15} className="animate-spin"/>:<RefreshCw size={15}/>}{testing?'測試中……':'測試連線並載入可用模型'}
+          </button>
+          {apiKey.trim()&&<button type="button" onClick={()=>{setApiKey('');setStatus(null);}} className="px-3 py-2 rounded-lg text-sm text-muted">清除金鑰</button>}
+        </div>
+
+        {status&&<p className={`text-sm rounded-lg p-3 ${status.ok?'bg-accentsoft text-accent':'bg-pensoft text-pen'}`}>{status.msg}</p>}
+
+        <div className="grid gap-3 sm:grid-cols-2 pt-2 border-t border-line">
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="g-std" className="text-sm font-bold">標準模式模型</label>
+            <select id="g-std" value={stdInList?standardModel:'__custom__'} onChange={e=>{if(e.target.value!=='__custom__')setStandardModel(e.target.value);else setStandardModel('');}}
+              className="rounded-lg border border-line bg-bg px-3 py-2 text-sm">
+              {models.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
+              <option value="__custom__">手動輸入其他模型代碼…</option>
+            </select>
+            {!stdInList&&<input value={standardModel} onChange={e=>setStandardModel(e.target.value)} placeholder="輸入模型代碼，例如 gemini-4-hydrogen"
+              className="rounded-lg border border-line bg-bg px-3 py-1.5 text-sm font-mono"/>}
+            <span className="text-xs text-muted">一般單篇批改使用（推薦 gemini-4-hydrogen）。</span>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="g-lite" className="text-sm font-bold">省額度／快速模式模型</label>
+            <select id="g-lite" value={liteInList?liteModel:'__custom__'} onChange={e=>{if(e.target.value!=='__custom__')setLiteModel(e.target.value);else setLiteModel('');}}
+              className="rounded-lg border border-line bg-bg px-3 py-2 text-sm">
+              {models.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
+              <option value="__custom__">手動輸入其他模型代碼…</option>
+            </select>
+            {!liteInList&&<input value={liteModel} onChange={e=>setLiteModel(e.target.value)} placeholder="輸入模型代碼，例如 gemini-3.5-flash-lite"
+              className="rounded-lg border border-line bg-bg px-3 py-1.5 text-sm font-mono"/>}
+            <span className="text-xs text-muted">省額度模式、失敗備援與全班批次使用。</span>
+          </div>
+        </div>
+
+        <label htmlFor="g-max" className="text-sm flex items-center gap-2">
+          <span className="font-bold">單篇作文頁數上限</span>
+          <select id="g-max" value={maxPages} onChange={e=>setMaxPages(Number(e.target.value))} className="rounded-lg border border-line bg-bg px-2.5 py-1.5 tnum">
+            {[3,4,5,6,8,10].map(n=><option key={n} value={n}>最多 {n} 頁</option>)}
+          </select>
+          <span className="text-xs text-muted">（頁數越多單次耗時越長）</span>
+        </label>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-line">
+          <button type="button" onClick={onClose} className="px-4 py-2 rounded-lg border border-line text-sm">取消</button>
+          <button type="button" onClick={handleSave} className="px-4 py-2 rounded-lg bg-accent text-onaccent text-sm font-bold">儲存設定</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ===== 批閱工作區 ===== */
+function Workstation({doc,sample,downloads,showRed,onNext,onSaved,saveMode,onOpenSettings}){
+  const saved=useMemo(()=>ls.get('gradeEdits:'+doc.key,{}),[doc.key]);
+  const [page,setPage]=useState(0);
+  const [selected,setSelected]=useState(null);
+  const [tab,setTab]=useState('score');
+  const [ignored,setIgnored]=useState(saved.ignored||{});
+  const [levels,setLevels]=useState(saved.levels||doc.dimensions.map(d=>d.level));
+  const [overall,setOverall]=useState(saved.overall??doc.overall);
+  const [score100,setScore100]=useState(saved.score100??doc.score100??'');
+  const [notes,setNotes]=useState(saved.notes||{});
+  const [picked,setPicked]=useState(saved.picked||{});
+  const [text,setText]=useState(saved.text??doc.comment??'');
+  const [student,setStudent]=useState(saved.student??doc.student??'');
+  const [done,setDone]=useState(!!saved.done);
+  const [limit,setLimit]=useState(()=>ls.get('cmtLimit',150));
+  const [signer,setSigner]=useState(()=>ls.get('signer','葛瑞老師'));
+  const [copied,setCopied]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [undoText,setUndoText]=useState(null);
+  const [aiErr,setAiErr]=useState('');
+  const [exporting,setExporting]=useState(false);
+  const [toast,setToast]=useState(null);
+  const [perSheet,setPerSheet]=useState(()=>ls.get('pdfPerSheet',1));
+  useEffect(()=>{ls.set('pdfPerSheet',perSheet);},[perSheet]);
+  const mctl=useRef(null),taRef=useRef(null),stageRef=useRef(null),swipe=useRef(null);
+  const size=useSize(stageRef);
+
+  useEffect(()=>{ls.set('gradeEdits:'+doc.key,{ignored,levels,overall,score100,notes,picked,text,student,done});},[ignored,levels,overall,score100,notes,picked,text,student,done]);
+  useEffect(()=>{ls.set('cmtLimit',limit);},[limit]);
+  useEffect(()=>{ls.set('signer',signer);},[signer]);
+
+  const C_=doc.corrections,ids=doc.order;
+  const {colsShown,N0,typos,sheets,layoutFor}=useMemo(()=>docSheetsFor(doc,ignored),[doc,ignored]);
+  const total=sheets.length,essayTotal=doc.pages.length;
+  const cur=sheets[Math.min(page,total-1)];
+  const L=useMemo(()=>{if(!size.w||!cur)return null;const N=cur.kind==='essay'?cur.page.N:N0;return layoutFor(cur,fitC(N,colsShown,size.w-48,size.h-36),{showRed,ignored,selected,notes});},[size,cur,showRed,ignored,selected,notes]);
+
+  const go=d=>{setPage(p=>clamp(p+d,0,total-1));setSelected(null);};
+  useEffect(()=>{if(page>total-1)setPage(Math.max(0,total-1));},[total]);
+  useEffect(()=>{const h=e=>{if(/INPUT|TEXTAREA|SELECT/.test(e.target.tagName))return;if(e.key==='ArrowLeft')go(1);else if(e.key==='ArrowRight')go(-1);else if(e.key==='Escape')setSelected(null);};
+    window.addEventListener('keydown',h);return()=>window.removeEventListener('keydown',h);},[total]);
+
+  const selC=selected&&C_[selected];
+  const activeCount=ids.filter(i=>!ignored[i]).length;
+  const S=doc.stage||'國小';
+
+  /* 評語組合 */
+  const toggle=(di,oi)=>{const key=di+'-'+oi,sentence=doc.dimensions[di].options[oi],on=!picked[key];
+    setPicked(p=>({...p,[key]:on}));
+    setText(t=>on?(t.trim()?t.replace(/\s+$/,'')+'\n'+sentence:sentence):t.split('\n').filter(l=>l!==sentence).join('\n').replace(/\n{3,}/g,'\n\n'));};
+  const splitSign=()=>{const lines=text.split('\n');return {sign:lines.filter(l=>l.trim().startsWith('——')),body:lines.filter(l=>!l.trim().startsWith('——')).join('\n').trim()};};
+  const bodyLen=splitSign().body.replace(/\s/g,'').length;
+  const addSign=()=>{const s=`—— ${signer.trim()||'老師'}　${new Date().toLocaleDateString('zh-TW')}`;setText(t=>t.replace(/\s+$/,'')+(t.trim()?'\n\n':'')+s);};
+  const copyText=async()=>{try{await navigator.clipboard.writeText(text);setCopied('已複製');}catch(e){taRef.current?.select();setCopied('已選取，請按複製');}setTimeout(()=>setCopied(''),1800);};
+  const limitRule=`全文嚴格控制在 ${limit} 字以內（含標點）`;
+  const scoreLine=doc.dimensions.map((d,i)=>`${d.name} ${levels[i]} 級分`).join('、')+`；全文參考 ${overall} 級分`;
+  const runAI=async(prompt,sign,mode)=>{
+    setAiErr('');setUndoText(text);mctl.current=new AbortController();setBusy(mode);
+    try{const {text:out}=await sample(prompt,{jsonMode:false,signal:mctl.current.signal,...(saveMode?{modelTier:'quick'}:{modelTier:'complex'}),onText:({text:t})=>setText(t)});
+      setText(out.trim()+(sign.length?'\n\n'+sign.join('\n'):''));}
+    catch(e){setText(text);if(e?.code!=='cancelled'){setAiErr((ERR[e?.code]||'連線發生問題，請再試一次。')+(e?.message?`（${String(e.message).slice(0,60)}）`:''));setUndoText(null);}}
+    finally{setBusy(false);}
+  };
+  const mergeAll=()=>{const {sign,body}=splitSign();if(!body)return;
+    if(!sample){setUndoText(text);setText(body.split('\n').map(s=>s.trim()).filter(Boolean).join('')+(sign.length?'\n\n'+sign.join('\n'):''));return;}
+    runAI(`你是台灣${S}國語文老師。以下是老師為學生作文${doc.title?`〈${doc.title}〉`:''}挑選的評語片段。請把它們整合成一段通順、溫暖、口吻一致的總結評語，直接對學生說話（用「你」）：先肯定亮點，再自然帶出具體建議，最後一句鼓勵。保留片段重點（字數不夠時可精簡），不增加新的批評，不要條列、不要標題。${limitRule}。使用台灣標準繁體中文與${S}教學慣用語。只回覆評語本身。\n\n評語片段：\n${body}`,sign,'merge');};
+  const autoWrite=()=>{const {sign}=splitSign();
+    if(!sample){setUndoText(text);setText(doc.dimensions.map(d=>d.options[0]).filter(Boolean).join('')+(sign.length?'\n\n'+sign.join('\n'):''));return;}
+    const errs=ids.filter(i=>!ignored[i]).map(i=>`${C_[i].type}：${C_[i].original}→${C_[i].suggested||'刪除'}`).join('；');
+    const ref=doc.dimensions.map(d=>`${d.name}：${d.options.join(' ')}`).join('\n');
+    const gl=doc.goodOrder.map(g=>doc.goods[g].text).join('；');
+    runAI(`你是一位擁有20年教學經驗的台灣${S}國語文老師。請閱讀下面這篇${doc.grade?S+doc.grade:S}學生的作文，寫一段總結評語，直接對學生說話（用「你」）：先具體肯定這篇的亮點（可引用文中的佳句），再提出最重要的一到兩個改進方向，最後一句溫暖鼓勵。依國中教育會考寫作測驗的四個向度（立意取材、結構組織、遣詞造句、錯別字格式與標點）來思考，但不要逐項條列、不要標題、不要列出錯字。${limitRule}。使用台灣標準繁體中文與${S}教學慣用語。只回覆評語本身。\n\n題目：${doc.title||'（未訂）'}\n作文：\n${doc.paras.join('\n')}\n\n參考評分：${scoreLine}\n佳句：${gl||'無'}\n已發現的錯誤：${errs||'無'}\n各向度觀察：\n${ref}`,sign,'auto');};
+
+  /* 匯出 PDF ＋ 存檔（標準瀏覽器下載） */
+  const exportPdf=async()=>{
+    setToast(null);
+    if(!window.jspdf){setToast({err:true,msg:'PDF 工具沒有載入成功，請確認網路連線並重新整理頁面後再試。'});return;}
+    setExporting(true);
+    try{
+      const canvases=await docCanvases(doc,{ignored,levels,overall,score100,notes,text,student},perSheet);
+      const {jsPDF}=window.jspdf;const pdf=new jsPDF({unit:'mm',format:'a4',orientation:'l',compress:true});
+      canvases.forEach((c,i)=>{if(i)pdf.addPage('a4','l');pdf.addImage(c.toDataURL('image/jpeg',0.9),'JPEG',0,0,297,210);});
+      const date=new Date().toLocaleDateString('zh-TW');
+      await downloads.save({filename:`${safeName(student)||'作文'}_${safeName(doc.title)||'批改'}_${date.replace(/\//g,'-')}.pdf`,data:pdf.output('blob')});
+      setDone(true);onSaved&&onSaved(doc.key);
+      setToast({msg:'已存檔並開始下載 PDF'});
+    }catch(e){
+      console.warn('PDF 匯出失敗',e);
+      setToast({err:true,msg:`匯出沒有完成，請再試一次。${e?.message?`（${String(e.message).slice(0,50)}）`:''}`});
+    }finally{setExporting(false);}
+  };
+
+  /* 段落編號 */
+  const paraList=[];{let n=0;doc.pages.forEach((p,pi)=>p.blocks.forEach((b,bi)=>{if(b.type!=='para')return;if(!b.continued)n++;paraList.push({pi,bi,label:`第 ${pi+1} 頁・第 ${n} 段${b.continued?'（續）':''}`,note:b.note});}));}
+  const typeCounts={};ids.forEach(i=>{const t=typeTone(C_[i].type);typeCounts[t]=(typeCounts[t]||0)+1;});
+  const pickCorrection=id=>{const c=C_[id];if(c.page!=null)setPage(c.page);setSelected(id);};
+  const avg=(levels.reduce((a,b)=>a+b,0)/levels.length).toFixed(1);
+  const tabs=[{k:'score',label:'評分評語',icon:Award},{k:'fix',label:'修正・佳句・眉批',icon:ListChecks},...(doc.photos?.length?[{k:'photo',label:'原稿',icon:FileImage}]:[])];
+  const pageLabel=cur?.kind==='practice'?'錯字訂正頁':`作文第 ${(cur?.i??0)+1} 頁`;
+
+  return (
+    <div className="flex-1 min-h-0 grid lg:grid-cols-[minmax(0,1fr)_400px]">
+      <section className="flex flex-col min-h-0 h-[82vh] lg:h-auto">
+        <div ref={stageRef} className="flex-1 min-h-0 relative overflow-hidden"
+          onPointerDown={e=>{if(e.pointerType!=='mouse')swipe.current={x:e.clientX,y:e.clientY};}}
+          onPointerUp={e=>{const s=swipe.current;swipe.current=null;if(!s)return;const dx=e.clientX-s.x,dy=e.clientY-s.y;if(Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5)go(dx>0?1:-1);}}>
+          {L&&(
+            <div className="absolute inset-0 flex items-center justify-center">
+              <div className="relative">
+                {page<total-1&&<div className="absolute inset-0 sheet" style={{transform:'translate(-7px,6px)',opacity:.75}}/>}
+                {page<total-2&&<div className="absolute inset-0 sheet" style={{transform:'translate(-13px,11px)',opacity:.5}}/>}
+                <div key={doc.key+page} className="relative sheet-in"><Sheet L={L} selected={selected} onSelect={setSelected}/></div>
+              </div>
+            </div>)}
+        </div>
+        <div className="border-t border-line bg-panel px-4 py-2 flex items-center gap-3 min-h-[60px]">
+          <button onClick={()=>go(1)} disabled={page>=total-1} className="shrink-0 flex items-center gap-1 px-3 py-2 rounded-lg border border-line text-sm font-medium disabled:opacity-35"><ChevL size={18}/>下一頁</button>
+          <div className="flex-1 min-w-0">
+            {selC?(
+              <div className="flex items-center gap-3">
+                <span className="shrink-0 px-2 py-0.5 rounded-full text-xs font-bold bg-pen text-onaccent">{selC.type}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm truncate"><span className="line-through text-muted">{selC.original}</span><span className="mx-1.5 text-muted">→</span><b className="text-pen">{selC.suggested||'（刪除）'}</b></div>
+                  <div className="text-xs text-muted line-clamp-2">{selC.reason}</div>
+                </div>
+                <button onClick={()=>setIgnored(g=>({...g,[selected]:!g[selected]}))} className="shrink-0 text-xs px-2.5 py-1.5 rounded-lg border border-line">{ignored[selected]?'恢復紅筆':'略過此修正'}</button>
+                <button onClick={()=>setSelected(null)} aria-label="關閉" className="shrink-0 w-8 h-8 flex items-center justify-center rounded-lg text-muted"><X size={16}/></button>
+              </div>
+            ):(
+              <div className="flex items-center justify-center gap-3 text-sm text-muted">
+                <span className="flex gap-1.5" aria-hidden="true">{sheets.map((s,i)=><span key={i} className={`w-2 h-2 ${s.kind==='practice'?'rounded-sm':'rounded-full'} ${i===page?'bg-accent':'bg-line'}`}/>).reverse()}</span>
+                <span className="tnum">{pageLabel}（{page+1}／{total}）</span>
+                <span className="hidden xl:inline">・點紅筆標記看修正原因</span>
+              </div>)}
+          </div>
+          <button onClick={()=>go(-1)} disabled={page<=0} className="shrink-0 flex items-center gap-1 px-3 py-2 rounded-lg border border-line text-sm font-medium disabled:opacity-35">上一頁<ChevR size={18}/></button>
+        </div>
+      </section>
+
+      <aside className="border-t lg:border-t-0 lg:border-l border-line bg-panel flex flex-col min-h-0">
+        <div className="px-4 pt-3 pb-3 border-b border-line flex flex-col gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <label htmlFor="student" className="sr-only">學生姓名或座號</label>
+            <input id="student" value={student} onChange={e=>setStudent(e.target.value)} placeholder="學生姓名／座號" className="flex-1 min-w-0 rounded-lg border border-line bg-bg px-3 py-2 text-sm"/>
+            <button onClick={exportPdf} disabled={exporting} className="shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-lg bg-pen text-onaccent text-sm font-bold disabled:opacity-60">
+              {exporting?<Loader size={16} className="animate-spin"/>:<FileDown size={16}/>}{exporting?'產生中…':done?'重新匯出 PDF':'完成・匯出 PDF'}</button>
+          </div>
+          {toast&&<div className={`flex items-center gap-2 text-sm rounded-lg p-2 ${toast.err?'bg-pensoft text-pen':'bg-accentsoft text-accent'}`}>
+            {!toast.err&&<Check size={16}/>}<span className="flex-1">{toast.msg}</span>
+            {!toast.err&&<button onClick={onNext} className="shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-lg bg-accent text-onaccent font-bold">下一篇<ArrowRight size={15}/></button>}
+            <button onClick={()=>setToast(null)} aria-label="關閉" className="shrink-0 w-7 h-7 flex items-center justify-center"><X size={14}/></button></div>}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
+            <span className="flex items-center gap-1" role="radiogroup" aria-label="每張 A4 橫式放幾頁作文">A4 橫式：
+              {[1,2].map(n=><button key={n} role="radio" aria-checked={perSheet===n} onClick={()=>setPerSheet(n)}
+                className={`px-2 py-1 rounded-md border ${perSheet===n?'border-accent bg-accentsoft text-accent font-bold':'border-line'}`}>每張 {n} 頁</button>)}</span>
+            <span>{perSheet===2?'兩頁並排，第 1 頁在右；字會小一些，比較省紙。':'一頁放一張，字最大、最清楚。'}</span>
+          </div>
+        </div>
+        <div className="flex border-b border-line px-2 shrink-0" role="tablist">
+          {tabs.map(t=>{const Ic=t.icon;return(
+            <button key={t.k} role="tab" aria-selected={tab===t.k} onClick={()=>setTab(t.k)}
+              className={`flex-1 flex items-center justify-center gap-1.5 py-3 text-sm font-medium border-b-2 ${tab===t.k?'border-accent text-accent':'border-transparent text-muted'}`}><Ic size={16}/>{t.label}</button>);})}
+        </div>
+        <div className="flex-1 min-h-0 lg:overflow-y-auto px-4 py-4 flex flex-col gap-4">
+          {tab==='score'&&<>
+            <div className="rounded-xl bg-accentsoft p-4 flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <button onClick={()=>setOverall(v=>clamp(v-1,1,6))} aria-label="降低級分" className="w-8 h-8 rounded-full border border-line bg-panel flex items-center justify-center"><span className="text-lg leading-none">−</span></button>
+                <div className="text-4xl font-bold text-accent tnum leading-none">{overall}<span className="text-base font-medium ml-0.5">級分</span></div>
+                <button onClick={()=>setOverall(v=>clamp(v+1,1,6))} aria-label="提高級分" className="w-8 h-8 rounded-full border border-line bg-panel flex items-center justify-center"><span className="text-lg leading-none">+</span></button>
+              </div>
+              <label htmlFor="s100" className="flex items-center gap-2 text-sm">百分制
+                <input id="s100" type="number" min="0" max="100" value={score100} onChange={e=>setScore100(e.target.value===''?'':clamp(Number(e.target.value),0,100))}
+                  className="w-16 rounded-lg border border-line bg-panel px-2 py-1 text-lg font-bold tnum text-center"/>分</label>
+              <div className="w-full text-xs text-muted">AI 參考：{doc.overall} 級分{doc.score100!=null?`・${doc.score100} 分`:''}　四向度平均 {avg}　（會考寫作 1～6 級分）</div>
+            </div>
+            {doc.dimensions.map((d,di)=>(
+              <fieldset key={di} className="flex flex-col gap-2 pb-4 border-b border-line last:border-b-0">
+                <div className="flex items-center justify-between gap-2">
+                  <legend className="font-bold">{d.name}</legend>
+                  <div className="flex gap-1" role="radiogroup" aria-label={`${d.name}級分`}>
+                    {[1,2,3,4,5,6].map(n=>(
+                      <button key={n} role="radio" aria-checked={levels[di]===n} onClick={()=>setLevels(a=>a.map((v,j)=>j===di?n:v))}
+                        className={`relative w-7 h-7 rounded-md text-sm tnum font-medium ${levels[di]===n?'bg-accent text-onaccent':'border border-line text-muted'}`}>
+                        {n}{d.level===n&&<span className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-accent"/>}</button>))}
+                  </div>
+                </div>
+                <p className="text-xs text-muted leading-relaxed">{d.desc}</p>
+                {d.options.map((o,oi)=>{const k=di+'-'+oi,on=!!picked[k];return(
+                  <label key={k} htmlFor={'cm-'+k} className={`flex gap-3 items-start p-3 rounded-xl border cursor-pointer text-sm leading-relaxed ${on?'border-accent bg-accentsoft':'border-line'}`}>
+                    <input id={'cm-'+k} type="checkbox" checked={on} onChange={()=>toggle(di,oi)} className="mt-1 w-4 h-4 shrink-0" style={{accentColor:'var(--accent)'}}/>
+                    <span><span className="text-xs text-muted mr-1">{oi===0?'肯定亮點':'具體建議'}</span>{o}</span></label>);})}
+              </fieldset>))}
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <label htmlFor="final" className="font-bold flex items-center gap-2"><PenLine size={17}/>總結評語</label>
+                <span className={`text-xs tnum ${bodyLen>limit?'text-pen font-bold':'text-muted'}`}>{bodyLen}／{limit} 字</span>
+              </div>
+              <div className="flex flex-wrap gap-2 items-center">
+                <label htmlFor="limit" className="text-sm text-muted flex items-center gap-1">字數上限
+                  <select id="limit" value={limit} onChange={e=>setLimit(Number(e.target.value))} disabled={!!busy} className="rounded-lg border border-line bg-panel px-2 py-1.5 text-sm text-fg tnum">
+                    {[50,80,100,150,200,300].map(n=><option key={n} value={n}>{n} 字</option>)}</select></label>
+                {!busy?<>
+                  <button onClick={autoWrite} className="flex items-center gap-1 px-3 py-2 rounded-lg bg-accent text-onaccent text-sm font-bold"><Sparkles size={15}/>AI 自動</button>
+                  <button onClick={mergeAll} disabled={!text.trim()} className="flex items-center gap-1 px-3 py-2 rounded-lg border border-accent text-accent text-sm font-bold disabled:opacity-40"><CheckCheck size={15}/>一鍵整合</button>
+                </>:<button onClick={()=>mctl.current?.abort()} className="flex items-center gap-1 px-3 py-2 rounded-lg border border-line text-sm"><Loader size={15} className="animate-spin"/>{busy==='auto'?'AI 撰寫中':'整合中'}…按此停止</button>}
+                {undoText!==null&&!busy&&<button onClick={()=>{setText(undoText);setUndoText(null);}} className="flex items-center gap-1 px-3 py-2 rounded-lg border border-line text-sm"><Undo2 size={15}/>復原</button>}
+              </div>
+              <p className="text-xs text-muted">
+                {sample
+                  ?`「AI 自動」依全文與評分用 Gemini 寫評語；「一鍵整合」把勾選的句子改寫成一段。簽名都會保留。${saveMode?'（省額度模式：使用快速模型）':''}`
+                  :<>尚未設定 Gemini API Key，按鈕只會合併現有句子。<button type="button" onClick={onOpenSettings} className="ml-1 text-accent underline font-bold">立即設定</button></>}
+              </p>
+              {aiErr&&<p className="text-sm rounded-lg bg-pensoft text-pen p-2">{aiErr}</p>}
+              <textarea id="final" ref={taRef} value={text} onChange={e=>{setText(e.target.value);setUndoText(null);}} readOnly={!!busy} rows={7}
+                placeholder="勾選上方評語、按「AI 自動」，或直接在這裡輸入……" className="w-full rounded-xl border border-line bg-bg p-3 text-[15px] leading-relaxed resize-y hand"/>
+              <div className="flex flex-wrap gap-2 items-center">
+                <input id="signer" value={signer} onChange={e=>setSigner(e.target.value)} aria-label="簽名" className="flex-1 min-w-0 rounded-lg border border-line bg-bg px-3 py-2 text-sm"/>
+                <button onClick={addSign} className="flex items-center gap-1 px-3 py-2 rounded-lg border border-line text-sm"><PenTool size={15}/>加上簽名</button>
+                <button onClick={copyText} className="flex items-center gap-1 px-3 py-2 rounded-lg bg-accent text-onaccent text-sm font-medium"><Copy size={15}/>{copied||'複製'}</button>
+              </div>
+            </div>
+          </>}
+
+          {tab==='fix'&&<>
+            <div className="flex flex-wrap gap-2 text-xs">
+              {Object.entries(typeCounts).map(([t,n])=><span key={t} className="px-2.5 py-1 rounded-full bg-pensoft text-pen font-medium tnum">{t} {n}</span>)}
+              <span className="px-2.5 py-1 rounded-full bg-accentsoft text-accent font-medium tnum">採用 {activeCount}／{ids.length}</span>
+              {typos.length>0&&<button onClick={()=>{setPage(essayTotal);setSelected(null);}} className="px-2.5 py-1 rounded-full border border-line text-muted">看錯字訂正頁 →</button>}
+            </div>
+            {(doc.formatNote||doc.note)&&<div className="text-sm rounded-xl border border-line p-3 flex flex-col gap-1 leading-relaxed">
+              {doc.formatNote&&<div><b>格式提醒：</b>{doc.formatNote}</div>}
+              {doc.note&&<div className="text-muted">{doc.note}</div>}</div>}
+            <ul className="flex flex-col gap-2">
+              {ids.map(id=>{const c=C_[id],off=!!ignored[id];return(
+                <li key={id} className={`rounded-xl border ${selected===id?'border-pen':'border-line'} ${off?'opacity-55':''}`}>
+                  <div className="flex items-start gap-3 p-3">
+                    <button onClick={()=>pickCorrection(id)} className="flex-1 min-w-0 text-left flex flex-col gap-1">
+                      <span className="flex items-center gap-2 text-xs">
+                        <span className="px-2 py-0.5 rounded-full bg-pensoft text-pen font-bold">{c.type}</span>
+                        <span className="text-muted tnum">{c.page!=null?`第 ${c.page+1} 頁`:'未標於原文'}</span></span>
+                      <span className="text-[15px] hand"><span className="line-through text-muted">{c.original}</span><span className="mx-1.5 text-muted">→</span><b className="text-pen">{c.suggested||'（刪除）'}</b></span>
+                      <span className="text-xs text-muted leading-relaxed">{c.reason}</span>
+                    </button>
+                    <label className="shrink-0 flex flex-col items-center gap-1 text-[11px] text-muted cursor-pointer" htmlFor={'use-'+id}>
+                      <input id={'use-'+id} type="checkbox" checked={!off} onChange={()=>setIgnored(g=>({...g,[id]:!g[id]}))} className="w-4 h-4" style={{accentColor:'var(--pen)'}}/>採用</label>
+                  </div>
+                </li>);})}
+            </ul>
+            {doc.goodOrder.length>0&&<div className="flex flex-col gap-2 pt-2 border-t border-line">
+              <h3 className="font-bold">佳句 <span className="text-xs font-normal text-muted">（作文左側紅色波浪線）</span></h3>
+              {doc.goodOrder.map(gid=>{const g=doc.goods[gid];return(
+                <button key={gid} onClick={()=>{setPage(g.page);setSelected(null);}} className="text-left rounded-xl border border-line p-3 flex flex-col gap-1">
+                  <span className="text-xs text-muted tnum">第 {g.page+1} 頁</span>
+                  <span className="hand text-[15px]">「{g.text}」</span>
+                  {g.reason&&<span className="text-xs text-muted leading-relaxed">{g.reason}</span>}</button>);})}
+            </div>}
+            <div className="flex flex-col gap-3 pt-2 border-t border-line">
+              <h3 className="font-bold">眉批</h3>
+              {paraList.map(p=>{const k=`${p.pi}-${p.bi}`;return(
+                <label key={k} htmlFor={'note-'+k} className="flex flex-col gap-1 text-xs text-muted">{p.label}
+                  <textarea id={'note-'+k} rows={2} value={notes[k]??p.note} onChange={e=>setNotes(n=>({...n,[k]:e.target.value}))}
+                    placeholder="寫下這一段的眉批" className="rounded-lg border border-line bg-bg px-3 py-2 text-sm text-fg hand resize-y"/></label>);})}
+            </div>
+          </>}
+
+          {tab==='photo'&&(cur?.kind==='essay'&&doc.photos?.[cur.i]
+            ?<div className="flex flex-col gap-2">
+              <div className="text-sm text-muted">第 {cur.i+1} 頁原稿（照片只保留到關閉頁面為止）</div>
+              <img src={doc.photos[cur.i]} alt={`第 ${cur.i+1} 頁原稿照片`} className="w-full rounded-xl border border-line"/></div>
+            :<p className="text-sm text-muted">這一頁沒有原稿照片。</p>)}
+
+          <p className="mt-auto pt-4 text-[11px] text-muted text-center">Ray's Classroom Lab・Design by Ray Chen／陳耿睿（Gemini 獨立版）</p>
+        </div>
+      </aside>
+    </div>);
+}
+
+/* ===== 全班批次面板 ===== */
+function BatchPanel(p){
+  const st={wait:['等待中','bg-bg text-muted'],run:['批改中','bg-accentsoft text-accent'],done:['完成','bg-accent text-onaccent'],fail:['失敗','bg-pensoft text-pen']};
+  const hasWait=p.batch.some(x=>x.status==='wait');
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="grid gap-4 md:grid-cols-[1.3fr_1fr]">
+        <div className="flex flex-col gap-3">
+          <div onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();p.setBFiles(f=>[...f,...e.dataTransfer.files]);}}
+            className="rounded-xl border-2 border-dashed border-line p-4 flex flex-col items-center gap-2 text-center">
+            <Upload size={26} className="text-accent"/>
+            <div className="font-bold">一次選全班的檔案</div>
+            <div className="text-xs text-muted leading-relaxed">• 每位學生一個 PDF：檔名取「座號_姓名」，一個檔案就是一位<br/>• 全班掃成一個 PDF：設定每位學生幾頁，會自動切開<br/>• 照片：依檔名排序，每 N 張算一位</div>
+            <input id="b-files" ref={p.bInput} type="file" multiple hidden accept="image/*,.heic,.heif,application/pdf,.pdf" onChange={e=>{p.setBFiles(f=>[...f,...e.target.files]);e.target.value='';}}/>
+            <div className="flex gap-2">
+              <button onClick={()=>p.bInput.current?.click()} className="px-4 py-2 rounded-lg border border-line text-sm flex items-center gap-1"><ImageIcon size={16}/>選擇檔案</button>
+              {p.bFiles.length>0&&<button onClick={()=>p.setBFiles([])} className="px-3 py-2 rounded-lg text-sm text-muted">清除（{p.bFiles.length} 個檔案）</button>}
+            </div>
+          </div>
+          <label htmlFor="b-per" className="text-sm flex items-center gap-2">每位學生
+            <select id="b-per" value={p.bPer} onChange={e=>p.setBPer(Number(e.target.value))} className="rounded-lg border border-line bg-bg px-2 py-1.5 tnum">
+              {Array.from({length:Math.max(1,p.maxCount)},(_,i)=><option key={i} value={i+1}>{i+1} 頁</option>)}</select>
+            <span className="text-xs text-muted">（全班合成一個 PDF 或傳照片時使用）</span></label>
+          <label htmlFor="b-names" className="text-sm flex flex-col gap-1">學生名單（選填，一行一位，依順序對應）
+            <textarea id="b-names" rows={3} value={p.bNames} onChange={e=>p.setBNames(e.target.value)} placeholder={'01 林小美\n02 王大明\n03 陳小華'} className="rounded-lg border border-line bg-bg px-3 py-2 text-sm"/></label>
+        </div>
+        <div className="flex flex-col gap-3">
+          <label className="text-sm flex flex-col gap-1" htmlFor="b-grade">年級
+            <select id="b-grade" value={p.grade} onChange={e=>p.setGrade(e.target.value)} className="rounded-lg border border-line bg-bg px-3 py-2">
+              <option value="">未指定</option>
+              <optgroup label="國小">{['一','二','三','四','五','六'].map(g=><option key={g} value={g+'年級'}>{g}年級</option>)}</optgroup>
+              <optgroup label="國中">{['七','八','九'].map(g=><option key={g} value={g+'年級'}>{g}年級</option>)}</optgroup></select></label>
+          <label className="text-sm flex flex-col gap-1" htmlFor="b-topic">作文題目（選填）
+            <input id="b-topic" value={p.topic} onChange={e=>p.setTopic(e.target.value)} className="rounded-lg border border-line bg-bg px-3 py-2"/></label>
+          <label htmlFor="b-save" className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer ${p.saveMode?'border-accent bg-accentsoft':'border-line'}`}>
+            <input id="b-save" type="checkbox" checked={p.saveMode} onChange={e=>p.setSaveMode(e.target.checked)} className="mt-1 w-4 h-4" style={{accentColor:'var(--accent)'}}/>
+            <span className="text-sm"><b>省額度模式</b><span className="block text-xs text-muted">改用快速模型（{p.liteModel}），全班一次批建議打開。</span></span></label>
+          {p.bPlanBusy&&<div className="text-sm text-muted flex items-center gap-2"><Loader size={15} className="animate-spin"/>{p.bPlanBusy}</div>}
+          {p.bPlan&&<button onClick={p.startBatch} disabled={!p.sample} className="px-4 py-3 rounded-xl bg-accent text-onaccent font-bold flex items-center justify-center gap-2 disabled:opacity-40"><Sparkles size={18}/>加入批次並開始（{p.bPlan.length} 位）</button>}
+          {!p.sample&&<div className="text-sm rounded-lg bg-pensoft text-pen p-3 flex items-center justify-between gap-2">
+            <span>請先設定 Gemini API Key，才能開始批改。</span>
+            <button type="button" onClick={p.onOpenSettings} className="shrink-0 px-3 py-1.5 rounded-lg bg-pen text-onaccent text-xs font-bold">立即設定</button>
+          </div>}
+        </div>
+      </div>
+
+      {p.bPlan&&<div className="rounded-xl border border-line p-3 flex flex-col gap-2">
+        <div className="text-sm font-bold">即將批改 {p.bPlan.length} 位（請確認名字和頁數）</div>
+        <ol className="grid gap-1 sm:grid-cols-2 text-sm max-h-48 overflow-y-auto">
+          {p.bPlan.map((x,i)=><li key={i} className="flex items-center gap-2"><span className="text-muted tnum w-6 text-right">{i+1}.</span><span className="truncate">{x.label}</span><span className="text-xs text-muted shrink-0">{x.pages} 頁</span>{x.warn&&<span className="text-xs text-pen shrink-0">{x.warn}</span>}</li>)}
+        </ol>
+      </div>}
+
+      {p.batchMsg&&<p className="text-sm rounded-lg bg-accentsoft text-accent p-3">{p.batchMsg}</p>}
+
+      {p.batch.length>0&&<div className="rounded-xl border border-line overflow-hidden">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-bg border-b border-line">
+          <span className="font-bold text-sm tnum">批次進度 {p.bDone.length}／{p.batch.length}</span>
+          {p.bLeft>0&&<span className="text-xs text-muted">每位約 30 秒～2 分鐘，請保持這個頁面開著、螢幕不要關。可以先關掉這個視窗檢查已完成的作文。</span>}
+          <span className="ml-auto flex gap-2">
+            {p.batchRun?<button onClick={p.pauseBatch} className="px-3 py-1.5 rounded-lg border border-line text-sm flex items-center gap-1"><Square size={13}/>暫停</button>
+              :hasWait&&<button onClick={()=>{p.setBatchMsg('');p.setBatchRun(true);}} disabled={!p.sample} className="px-3 py-1.5 rounded-lg bg-accent text-onaccent text-sm font-bold disabled:opacity-40">繼續</button>}
+            {!p.batchRun&&<button onClick={()=>p.setBatchList(b=>b.filter(x=>x.status!=='done'))} className="px-3 py-1.5 rounded-lg text-sm text-muted">清除已完成</button>}
+          </span>
+        </div>
+        <ul className="max-h-72 overflow-y-auto divide-y divide-[color:var(--line)]">
+          {p.batch.map((x,i)=>{const [t,cls]=st[x.status];return(
+            <li key={x.id} className={`flex items-center gap-3 px-3 py-2 text-sm ${p.doc?.key===x.doc?.key?'bg-accentsoft':''}`}>
+              <span className="text-muted tnum w-6 text-right">{i+1}</span>
+              <span className="min-w-0 flex-1"><span className="truncate block">{x.label}<span className="text-xs text-muted ml-2">{x.pages} 頁</span></span>
+                {x.msg&&<span className={`block text-xs ${x.status==='fail'?'text-pen':'text-muted'}`}>{x.msg}</span>}</span>
+              <span className={`shrink-0 px-2 py-0.5 rounded-full text-xs font-bold flex items-center gap-1 ${cls}`}>{x.status==='run'&&<Loader size={12} className="animate-spin"/>}{t}</span>
+              {x.status==='done'&&<button onClick={()=>p.openBatchDoc(x.doc)} className="shrink-0 px-3 py-1 rounded-lg border border-accent text-accent text-xs font-bold">開啟</button>}
+              {x.status==='fail'&&<button onClick={()=>{p.upd(x.id,{status:'wait',msg:''});if(!p.batchRun)p.setBatchRun(true);}} className="shrink-0 px-3 py-1 rounded-lg border border-line text-xs">重試</button>}
+              {(x.status==='wait'||x.status==='fail')&&<button onClick={()=>p.setBatchList(b=>b.filter(y=>y.id!==x.id))} aria-label={`移除 ${x.label}`} className="shrink-0 w-7 h-7 flex items-center justify-center text-muted"><X size={14}/></button>}
+            </li>);})}
+        </ul>
+        {p.bDone.length>0&&<div className="flex flex-wrap items-center gap-2 px-3 py-3 border-t border-line bg-bg">
+          <span className="text-sm font-bold">全班匯出</span>
+          <button onClick={p.exportClassPdf} className="px-3 py-2 rounded-lg bg-pen text-onaccent text-sm font-bold flex items-center gap-1"><FileDown size={15}/>全班合併 PDF（{p.bDone.length} 位）</button>
+          <button onClick={p.exportCsv} className="px-3 py-2 rounded-lg border border-line text-sm flex items-center gap-1"><ListChecks size={15}/>成績總表 CSV</button>
+          {p.bExport&&<span className="text-xs text-muted w-full">{p.bExport}</span>}
+          <span className="text-xs text-muted w-full">匯出時會套用你在每篇作文裡的修改（略過的修正、調整的級分、評語）。</span>
+        </div>}
+      </div>}
+    </div>);
+}
+
+/* ===== 主程式：上傳、Gemini AI 解析、紀錄 ===== */
+function App(){
+  const sampleDoc=useMemo(()=>buildDoc(SAMPLE_RAW,{key:'sample-v3',label:'範例：一次難忘的挑戰',stage:'國小',grade:'六年級',student:'範例 王小明'}),[]);
+  const [doc,setDoc]=useState(sampleDoc);
+  const [hist,setHist]=useState(()=>ls.get('essayHistory2',[]));
+  const [showRed,setShowRed]=useState(true);
+  const [saveMode,setSaveMode]=useState(()=>ls.get('saveMode',false));
+  const [modal,setModal]=useState(false);
+  const [settingsOpen,setSettingsOpen]=useState(false);
+  const [geminiCfg,setGeminiCfg]=useState(()=>{
+    const raw=ls.get('geminiCfg',{});
+    const norm=normalizeGeminiCfg(raw);
+    if(raw&&(raw.standardModel!==norm.standardModel||raw.liteModel!==norm.liteModel))ls.set('geminiCfg',norm);
+    return norm;
+  });
+  const [files,setFiles]=useState([]);
+  const [grade,setGrade]=useState(()=>ls.get('lastGrade',''));
+  const [topic,setTopic]=useState('');
+  const [studentIn,setStudentIn]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [progress,setProgress]=useState('');
+  const [err,setErr]=useState('');
+  const [drag,setDrag]=useState(false);
+  const [,force]=useState(0);
+  const [pdfDoc,setPdfDoc]=useState(null);   // {name,pdf,total,thumbs:[],used:{}}
+  const [pdfBusy,setPdfBusy]=useState('');
+  const [perStudent,setPerStudent]=useState(()=>ls.get('perStudent',1));
+  const ctl=useRef(null),inputRef=useRef(null),attempts=useRef(0);
+
+  const sample=useMemo(()=>createGeminiSampler(geminiCfg),[geminiCfg.apiKey,geminiCfg.standardModel,geminiCfg.liteModel]);
+  const downloads=browserDownloads;
+  const maxCount=clamp(Number(geminiCfg.maxPages)||6,1,10);
+
+  const saveGeminiCfg=next=>{setGeminiCfg(next);ls.set('geminiCfg',next);};
+  useEffect(()=>{ls.set('lastGrade',grade);},[grade]);
+  useEffect(()=>{ls.set('saveMode',saveMode);},[saveMode]);
+
+  const openPdf=async file=>{
+    setPdfBusy('正在開啟 PDF……');setErr('');
+    try{
+      const lib=await loadPdfJs();
+      const pdf=await lib.getDocument({data:await file.arrayBuffer(),isEvalSupported:false,useSystemFonts:true}).promise;
+      const total=pdf.numPages,d={name:file.name||'PDF',pdf,total,thumbs:Array(total).fill(null),used:{}};
+      if(pdfDoc?.thumbs)revokeUrls(pdfDoc.thumbs);
+      setPdfDoc(d);
+      if(total<=maxCount-files.length){for(let i=1;i<=total;i++)await addPdfPage(d,i,true);}
+      for(let i=1;i<=Math.min(total,80);i++){setPdfBusy(`正在產生縮圖 ${i}／${total}`);const b=await renderPdfPage(pdf,i,220,0.7);const u=URL.createObjectURL(b);
+        setPdfDoc(p=>p&&p.pdf===pdf?{...p,thumbs:p.thumbs.map((t,j)=>j===i-1?u:t)}:p);}
+    }catch(e){console.warn('PDF',e);setErr(/load /.test(e?.message||'')?'PDF 工具載入失敗，請重新整理頁面後再試。':'這個 PDF 無法開啟，請確認檔案沒有加密或損壞。');}
+    finally{setPdfBusy('');}
+  };
+  const addPdfPage=async(d,i,silent)=>{
+    if(!silent)setPdfBusy(`正在轉換第 ${i} 頁……`);
+    try{const b=await renderPdfPage(d.pdf,i,2000,0.9);const f=Object.assign(b,{url:URL.createObjectURL(b),pdfName:d.name,pdfPage:i});
+      setFiles(a=>a.length>=maxCount||a.some(x=>x.pdfName===d.name&&x.pdfPage===i)?a:[...a,f]);}
+    finally{if(!silent)setPdfBusy('');}
+  };
+  const togglePdfPage=i=>{
+    if(!pdfDoc||pdfBusy)return;
+    const has=files.find(x=>x.pdfName===pdfDoc.name&&x.pdfPage===i);
+    if(has){revokeUrls([has.url]);setFiles(a=>a.filter(x=>x!==has));return;}
+    if(files.length>=maxCount){setErr(`一次最多 ${maxCount} 頁，請先移除其他頁。`);return;}
+    setErr('');addPdfPage(pdfDoc,i);
+  };
+  const nextUnused=async()=>{
+    if(!pdfDoc)return;const want=Math.min(perStudent,maxCount);const picks=[];
+    for(let i=1;i<=pdfDoc.total&&picks.length<want;i++)if(!pdfDoc.used[i])picks.push(i);
+    if(!picks.length){setErr('這個 PDF 的每一頁都批改過了。');return;}
+    setFiles(a=>{revokeUrls(a.filter(x=>x.pdfName===pdfDoc.name).map(x=>x.url));return a.filter(x=>x.pdfName!==pdfDoc.name);});
+    setErr('');
+    setPdfBusy('正在轉換頁面……');try{for(const i of picks)await addPdfPage(pdfDoc,i,true);}finally{setPdfBusy('');}
+  };
+  const addFiles=async list=>{
+    const arr=[...list];const pdf=arr.find(isPdf);
+    const imgs=arr.filter(f=>!isPdf(f)&&isImg(f));
+    const others=arr.filter(f=>!isPdf(f)&&!isImg(f));
+    setErr(others.length?`「${others[0].name}」不是照片或 PDF，已略過。`:'');
+    if(imgs.length){
+      const room=Math.max(0,maxCount-files.length),take=imgs.slice(0,room),bad=[];
+      if(imgs.length>room)setErr(`一篇最多 ${maxCount} 頁，多出的照片已略過。`);
+      setPdfBusy('正在處理照片……');
+      const done=[];
+      for(const f of take){try{done.push(await normalizeImage(f));}catch(e){console.warn('照片處理失敗',e);bad.push(f.name||'照片');}}
+      setPdfBusy('');
+      if(done.length)setFiles(a=>[...a,...done].slice(0,maxCount));
+      if(bad.length)setErr(`有 ${bad.length} 張照片打不開（可能是 HEIC 格式）。請在相機設定改用「最相容」格式，或截圖後再上傳。`);
+    }
+    if(pdf)openPdf(pdf);
+  };
+  const move=(i,d)=>setFiles(f=>{const a=[...f];const j=i+d;if(j<0||j>=a.length)return a;[a[i],a[j]]=[a[j],a[i]];return a;});
+  const openNext=()=>{setFiles([]);setStudentIn('');setErr('');setModal(true);};
+  const isDone=k=>!!ls.get('gradeEdits:'+k,{}).done;
+
+  const analyze=async()=>{
+    if(!sample||!files.length)return;
+    ctl.current=new AbortController();
+    const tier=saveMode||attempts.current>0?'default':'complex';attempts.current++;
+    const activeModel=tier==='default'?geminiCfg.liteModel:geminiCfg.standardModel;
+    setBusy(true);setErr('');setProgress(attempts.current>1?`重新分析中（改用 ${activeModel}）……`:saveMode?`Gemini（${activeModel}）正在逐格辨識手寫字……`:`Gemini（${activeModel}）正在逐格辨識手寫字……`);
+    try{
+      let out;
+      try{
+        out=await sample(buildPrompt(grade,topic.trim(),files.length,saveMode),{
+          images:[...files],
+          modelTier:tier,
+          jsonMode:true,
+          signal:ctl.current.signal,
+          onStatus:msg=>setProgress(msg),
+          onThinking:m=>setProgress(`Gemini（${m||activeModel}）正在仔細閱讀與思考批改重點……`),
+          onText:({text,model:m})=>setProgress(`正在批改並整理版面（${m||activeModel}）……（已產生 ${text.length} 字）`)
+        });
+      }
+      catch(e){const salvage=e?.text&&parseLoose(e.text);if(salvage&&e.code!=='cancelled')out={text:e.text};else throw e;}
+      const raw=parseLoose(out.text);
+      if(!raw)throw {code:out.truncated?'truncated':'invalid_json'};
+      const key='e'+Date.now();
+      const d=buildDoc(raw,{key,stage:stageOf(grade),grade,student:studentIn.trim(),photos:files.map(f=>f.url)});
+      if(!d.pages.length)throw {code:'empty_completion'};
+      d.label=(studentIn.trim()?studentIn.trim()+'・':'')+(d.title||('作文 '+new Date().toLocaleTimeString('zh-TW',{hour:'2-digit',minute:'2-digit'})));
+      setDoc(d);
+      const h=[{key,label:d.label,time:new Date().toLocaleString('zh-TW'),doc:{...d,photos:null}},...hist].slice(0,80);
+      setHist(h);ls.set('essayHistory2',h);
+      const fromPdf=files.filter(f=>pdfDoc&&f.pdfName===pdfDoc.name);
+      if(fromPdf.length){setPdfDoc(p=>p?{...p,used:{...p.used,...Object.fromEntries(fromPdf.map(f=>[f.pdfPage,true]))}}:p);setPerStudent(fromPdf.length);ls.set('perStudent',fromPdf.length);}
+      setFiles([]);setTopic('');setStudentIn('');attempts.current=0;setModal(false);
+    }catch(e){
+      console.warn('AI 批閱失敗',e);
+      if(e?.code!=='cancelled'){
+        const base=e?.code?(ERR[e.code]||'連線中斷或服務暫時忙碌，請再試一次。'):'AI 回覆的資料無法顯示，請再試一次。';
+        const tail=e?.message?`（${String(e.message).slice(0,80)}）`:(e?.code?`（代碼：${e.code}）`:'');
+        setErr(base+tail);
+      }
+    }finally{setBusy(false);setProgress('');}
+  };
+  const delHist=k=>{
+    const h=hist.filter(x=>x.key!==k);
+    setHist(h);ls.set('essayHistory2',h);
+    ls.del('gradeEdits:'+k);
+  };
+
+  /* ===== 全班批次 ===== */
+  const [mtab,setMtab]=useState('one');
+  const [bFiles,setBFiles]=useState([]);
+  const [bPer,setBPer]=useState(()=>ls.get('perStudent',1));
+  const [bNames,setBNames]=useState('');
+  const [bPlan,setBPlan]=useState(null);
+  const [bPlanBusy,setBPlanBusy]=useState('');
+  const [batch,setBatch]=useState([]);
+  const batchRef=useRef([]);
+  const [batchRun,setBatchRun]=useState(false);
+  const [batchMsg,setBatchMsg]=useState('');
+  const [bExport,setBExport]=useState('');
+  const bctl=useRef(null),bInput=useRef(null);
+  const setBatchList=fn=>setBatch(b=>{const nb=typeof fn==='function'?fn(b):fn;batchRef.current=nb;return nb;});
+  const upd=(id,patch)=>setBatchList(b=>b.map(x=>x.id===id?{...x,...patch}:x));
+  const natural=(a,b)=>String(a.name||'').localeCompare(String(b.name||''),'zh-Hant',{numeric:true});
+  const baseName=f=>String(f.name||'').replace(/\.[^.]+$/,'');
+  const nameList=()=>bNames.split('\n').map(x=>x.trim()).filter(Boolean);
+
+  useEffect(()=>{
+    if(!bFiles.length){setBPlan(null);return;}
+    let alive=true;
+    (async()=>{
+      const files=[...bFiles].sort(natural),pdfs=files.filter(isPdf),imgs=files.filter(f=>!isPdf(f)&&isImg(f)),plan=[];
+      setBPlanBusy('正在讀取檔案……');
+      try{
+        if(pdfs.length){const lib=await loadPdfJs();
+          for(const f of pdfs){
+            const pdf=await lib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false,useSystemFonts:true}).promise,n=pdf.numPages;
+            if(pdfs.length===1&&!imgs.length&&n>bPer){
+              for(let i=1;i<=n;i+=bPer){const pages=[];for(let j=i;j<i+bPer&&j<=n;j++)pages.push(j);
+                plan.push({src:{kind:'pdf',pdf,pages},pages:pages.length,auto:`第 ${i}${pages.length>1?'～'+(i+pages.length-1):''} 頁`});}
+            }else{const pages=[];for(let j=1;j<=Math.min(n,maxCount);j++)pages.push(j);
+              plan.push({src:{kind:'pdf',pdf,pages},pages:pages.length,auto:baseName(f),warn:n>maxCount?`共 ${n} 頁，只取前 ${maxCount} 頁`:''});}
+          }
+        }
+        for(let i=0;i<imgs.length;i+=bPer){const g=imgs.slice(i,i+bPer);plan.push({src:{kind:'img',files:g},pages:g.length,auto:baseName(g[0])+(g.length>1?' 等':'')});}
+        if(!alive)return;
+        const names=nameList();plan.forEach((p,i)=>{p.label=names[i]||p.auto;});
+        setBPlan(plan);setBatchMsg('');
+      }catch(e){console.warn(e);if(alive)setBatchMsg(/load /.test(e?.message||'')?'PDF 工具載入失敗，請重新整理頁面後再試。':'有檔案打不開（PDF 可能加密或損壞）。');}
+      finally{if(alive)setBPlanBusy('');}
+    })();
+    return()=>{alive=false;};
+  },[bFiles,bPer,maxCount]);
+  useEffect(()=>{const names=nameList();setBPlan(p=>p&&p.map((x,i)=>({...x,label:names[i]||x.auto})));},[bNames]);
+
+  const startBatch=()=>{
+    if(!bPlan?.length)return;
+    const t=Date.now();
+    setBatchList(b=>[...b,...bPlan.map((p,i)=>({id:`b${t}_${i}`,label:p.label,pages:p.pages,src:p.src,status:'wait',msg:'',grade,topic:topic.trim(),saveMode}))]);
+    setBFiles([]);setBPlan(null);setBNames('');setBatchMsg('');setBExport('');setBatchRun(true);
+    ls.set('perStudent',bPer);
+  };
+  const pauseBatch=()=>{setBatchRun(false);bctl.current?.abort();};
+
+  useEffect(()=>{
+    if(!batchRun||!sample)return;
+    let alive=true,lock=null;
+    (async()=>{
+      try{lock=await navigator.wakeLock?.request('screen');}catch(e){}
+      while(alive){
+        const it=batchRef.current.find(x=>x.status==='wait');
+        if(!it){setBatchRun(false);if(batchRef.current.some(x=>x.status==='done'))setBatchMsg('這一批批改完了！點「開啟」逐篇檢查，或在下方匯出全班 PDF 和成績表。');break;}
+        upd(it.id,{status:'run',msg:'準備照片……'});
+        let ok=false,lastErr=null;
+        try{
+          const blobs=[];
+          if(it.src.kind==='pdf'){for(const i of it.src.pages){const b=await renderPdfPage(it.src.pdf,i,2000,0.9);blobs.push(Object.assign(b,{url:URL.createObjectURL(b)}));}}
+          else for(const f of it.src.files)blobs.push(await normalizeImage(f));
+          for(const tier of (it.saveMode?['default','default']:['complex','default'])){
+            if(!alive)break;
+            bctl.current=new AbortController();upd(it.id,{msg:'Gemini 批改中……'});
+            try{
+              const out=await sample(buildPrompt(it.grade,it.topic,blobs.length,it.saveMode),{
+                images:blobs,
+                modelTier:tier,
+                jsonMode:true,
+                signal:bctl.current.signal,
+                onStatus:msg=>upd(it.id,{msg}),
+                onThinking:m=>upd(it.id,{msg:`Gemini（${m||'AI'}）正在閱讀與思考……`}),
+                onText:({text})=>upd(it.id,{msg:`Gemini 批改中……（${text.length} 字）`})
+              });
+              const raw=parseLoose(out.text);if(!raw)throw {code:out.truncated?'truncated':'invalid_json'};
+              const key='e'+Date.now()+Math.random().toString(36).slice(2,6);
+              const d=buildDoc(raw,{key,stage:stageOf(it.grade),grade:it.grade,student:it.label,photos:blobs.map(b=>b.url)});
+              if(!d.pages.length)throw {code:'empty_completion'};
+              d.label=it.label+(d.title?'・'+d.title:'');
+              setHist(h=>{const nh=[{key,label:d.label,time:new Date().toLocaleString('zh-TW'),doc:{...d,photos:null}},...h].slice(0,80);ls.set('essayHistory2',nh);return nh;});
+              upd(it.id,{status:'done',msg:'',doc:d});ok=true;lastErr=null;break;
+            }catch(e){lastErr=e;if(['cancelled','rate_limited','invalid_api_key','missing_api_key','model_not_found'].includes(e?.code))break;}
+          }
+          if(lastErr)throw lastErr;
+          if(!ok)upd(it.id,{status:'wait',msg:''});
+        }catch(e){
+          console.warn('批次批改失敗',e);
+          if(e?.code==='cancelled'){upd(it.id,{status:'wait',msg:''});break;}
+          if(e?.code==='rate_limited'){upd(it.id,{status:'wait',msg:''});setBatchRun(false);setBatchMsg('已達 Gemini API 頻率／額度上限，已自動暫停。稍候按「繼續」，會從這一位接著批。');break;}
+          if(['invalid_api_key','missing_api_key','model_not_found'].includes(e?.code)){upd(it.id,{status:'wait',msg:''});setBatchRun(false);setBatchMsg(ERR[e.code]);break;}
+          upd(it.id,{status:'fail',msg:(ERR[e?.code]||(e?.message==='decode'?'照片打不開':'這一位沒有批改成功'))+(e?.message&&e.message!=='decode'?`（${String(e.message).slice(0,40)}）`:'')});
+        }
+      }
+      try{lock&&lock.release();}catch(e){}
+    })();
+    return()=>{alive=false;};
+  },[batchRun,sample]);
+
+  const bDone=batch.filter(x=>x.status==='done');
+  const bLeft=batch.filter(x=>x.status==='wait'||x.status==='run').length;
+  const openBatchDoc=d=>{setDoc(d);setModal(false);};
+  const nextBatchDoc=()=>{const i=bDone.findIndex(x=>x.doc.key===doc.key);if(i>=0&&i<bDone.length-1){setDoc(bDone[i+1].doc);return true;}return false;};
+  const goNext=()=>{if(!nextBatchDoc())openNext();};
+  const exportClassPdf=async()=>{
+    if(!window.jspdf){setBExport('PDF 工具沒有載入成功，請確認網路連線並重新整理頁面後再試。');return;}
+    try{
+      const {jsPDF}=window.jspdf;const pdf=new jsPDF({unit:'mm',format:'a4',orientation:'l',compress:true});let first=true;
+      const per=ls.get('pdfPerSheet',1),docs=bDone.map(x=>x.doc);
+      for(let i=0;i<docs.length;i++){const d=docs[i];setBExport(`正在產生 PDF：${i+1}／${docs.length}（${d.student||d.label}）`);
+        const cs=await docCanvases(d,docEdits(d),per);
+        for(const c of cs){if(!first)pdf.addPage('a4','l');first=false;pdf.addImage(c.toDataURL('image/jpeg',0.85),'JPEG',0,0,297,210);}
+        const e=ls.get('gradeEdits:'+d.key,{});ls.set('gradeEdits:'+d.key,{...e,done:true});
+        await new Promise(r=>setTimeout(r,0));}
+      const date=new Date().toLocaleDateString('zh-TW').replace(/\//g,'-');
+      await downloads.save({filename:`全班作文批改_${safeName(docs[0]?.title)||'作文'}_${date}.pdf`,data:pdf.output('blob')});
+      setBExport(`已開始下載全班合併 PDF（${docs.length} 位）。`);force(n=>n+1);
+    }catch(e){console.warn(e);setBExport(`匯出沒有完成，請再試一次。${e?.message?`（${String(e.message).slice(0,40)}）`:''}`);}
+  };
+  const exportCsv=async()=>{
+    const rows=[['學生','題目','立意取材','結構組織','遣詞造句','錯別字格式標點','全文級分','百分制','修正數','錯別字數','總結評語']];
+    bDone.forEach(x=>{const d=x.doc,e=docEdits(d),act=d.order.filter(i=>!e.ignored[i]);
+      rows.push([e.student||d.student,d.title,...e.levels,e.overall,e.score100,act.length,act.filter(i=>isTypo(d.corrections[i])).length,String(e.text||'').replace(/\s*\n+\s*/g,' ')]);});
+    const csv='\uFEFF'+rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\r\n');
+    try{const date=new Date().toLocaleDateString('zh-TW').replace(/\//g,'-');
+      await downloads.save({filename:`全班作文成績_${date}.csv`,data:new Blob([csv],{type:'text/csv;charset=utf-8'})});setBExport('已開始下載成績總表 CSV（可用 Excel 直接開啟）。');}
+    catch(e){setBExport('成績表匯出沒有完成，請再試一次。');}
+  };
+
+  return (
+    <div className="min-h-full lg:h-full flex flex-col">
+      <header className="shrink-0 flex items-center gap-3 px-4 py-2.5 border-b border-line bg-panel">
+        <div className="w-9 h-9 rounded-lg bg-pen text-onaccent flex items-center justify-center shrink-0 hand font-bold text-lg">批</div>
+        <div className="shrink-0">
+          <div className="text-[10px] tracking-[.18em] text-muted leading-none mb-1">RAY'S CLASSROOM LAB · GEMINI</div>
+          <h1 className="font-bold leading-none">AI 助教批閱工作站</h1>
+        </div>
+        <div className="min-w-0 flex-1 hidden sm:flex items-center gap-2 pl-3 ml-1 border-l border-line">
+          <span className="truncate font-medium hand text-lg">〈{doc.title||'未訂題目'}〉</span>
+          <span className="shrink-0 text-xs text-muted">{doc.stage}{doc.grade}・{doc.pages.length} 頁</span>
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <button onClick={()=>setSettingsOpen(true)} title="設定 Gemini API Key 與模型"
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-sm ${sample?'border-line text-fg':'border-pen bg-pensoft text-pen font-bold'}`}>
+            <span className={`w-2 h-2 rounded-full ${sample?'bg-accent':'bg-pen'}`}/>
+            <Settings size={15}/>
+            <span className="hidden md:inline">{sample?'Gemini 設定':'設定 API Key'}</span>
+          </button>
+          <button onClick={()=>setSaveMode(v=>!v)} aria-pressed={saveMode} title={`省額度模式：改用 ${geminiCfg.liteModel}、批改重點較精簡`} className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-sm ${saveMode?'border-accent bg-accentsoft text-accent font-bold':'border-line text-muted'}`}><span className={`w-2 h-2 rounded-full ${saveMode?'bg-accent':'bg-line'}`}/><span className="hidden md:inline">省額度</span>{saveMode&&<span className="md:hidden">省</span>}</button>
+          <button onClick={()=>setShowRed(v=>!v)} aria-pressed={showRed} className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-sm ${showRed?'border-pen text-pen':'border-line text-muted'}`}>{showRed?<Eye size={16}/>:<EyeOff size={16}/>}<span className="hidden md:inline">紅筆</span></button>
+          {batch.length>0&&<button onClick={()=>{setMtab('batch');setModal(true);}} className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-accent text-accent text-sm font-bold tnum">
+            {batchRun&&<Loader size={15} className="animate-spin"/>}批次 {bDone.length}/{batch.length}</button>}
+          <button onClick={goNext} className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent text-onaccent text-sm font-bold"><Upload size={16}/>下一篇</button>
+        </div>
+      </header>
+
+      <Workstation key={doc.key} doc={doc} sample={sample} downloads={downloads} showRed={showRed} saveMode={saveMode} onNext={goNext} onSaved={()=>force(n=>n+1)} onOpenSettings={()=>setSettingsOpen(true)}/>
+
+      {settingsOpen&&<SettingsModal cfg={geminiCfg} onSave={saveGeminiCfg} onClose={()=>setSettingsOpen(false)}/>}
+
+      {modal&&(
+        <div className="fixed inset-0 z-20 flex items-center justify-center p-4" style={{background:'color-mix(in srgb, var(--fg) 40%, transparent)'}} onClick={e=>{if(e.target===e.currentTarget&&!busy)setModal(false);}}>
+          <div role="dialog" aria-modal="true" aria-label="新增批改" className="bg-panel rounded-2xl border border-line w-full max-w-4xl max-h-full overflow-y-auto p-5 flex flex-col gap-5">
+            <div className="flex items-center justify-between">
+              <div className="flex gap-1 p-1 rounded-xl bg-bg" role="tablist">
+                {[['one','單篇批改'],['batch','全班批次']].map(([k,l])=><button key={k} role="tab" aria-selected={mtab===k} onClick={()=>setMtab(k)}
+                  className={`px-4 py-2 rounded-lg text-sm font-bold ${mtab===k?'bg-panel text-accent shadow-sm':'text-muted'}`}>{l}</button>)}
+              </div>
+              {!busy&&<button onClick={()=>setModal(false)} aria-label="關閉" className="w-9 h-9 rounded-lg flex items-center justify-center text-muted"><X size={18}/></button>}
+            </div>
+            {mtab==='batch'&&<BatchPanel {...{bFiles,setBFiles,bPer,setBPer,bNames,setBNames,bPlan,bPlanBusy,batch,batchRun,batchMsg,bExport,bInput,maxCount,grade,setGrade,topic,setTopic,saveMode,setSaveMode,sample,startBatch,pauseBatch,setBatchRun,setBatchMsg,setBatchList,upd,openBatchDoc,exportClassPdf,exportCsv,bDone,bLeft,doc,liteModel:geminiCfg.liteModel,onOpenSettings:()=>setSettingsOpen(true)}}/>}
+            {mtab==='one'&&<div className="grid gap-5 md:grid-cols-[1.4fr_1fr]">
+              <div onDragOver={e=>{e.preventDefault();setDrag(true);}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);addFiles(e.dataTransfer.files);}}
+                className={`rounded-xl border-2 border-dashed p-5 flex flex-col gap-3 items-center justify-center text-center min-h-[220px] ${drag?'border-accent bg-accentsoft':'border-line'}`}>
+                {files.length===0?<>
+                  <Upload size={30} className="text-accent"/>
+                  <div className="font-bold">拍照，或上傳 PDF 掃描檔</div>
+                  <div className="text-sm text-muted">一篇最多 {maxCount} 頁，請依頁序選擇。全班掃成一個 PDF 也可以，接著挑出這位學生的頁面。</div>
+                </>:<div className="flex flex-wrap gap-4 justify-center">
+                  {files.map((f,i)=>(
+                    <div key={f.url} className="flex flex-col items-center gap-1">
+                      <div className="relative">
+                        <img src={f.url} alt={`第 ${i+1} 頁`} className="h-36 w-28 object-cover rounded-lg border border-line"/>
+                        <span className="absolute left-1 top-1 text-[11px] bg-fg text-panel rounded px-1.5">第 {i+1} 頁</span>
+                        {!busy&&<button onClick={()=>{revokeUrls([f.url]);setFiles(a=>a.filter((_,j)=>j!==i));}} aria-label="移除" className="absolute -right-2 -top-2 w-6 h-6 rounded-full bg-pen text-onaccent flex items-center justify-center"><X size={14}/></button>}
+                      </div>
+                      {!busy&&files.length>1&&<div className="flex gap-1">
+                        <button onClick={()=>move(i,-1)} disabled={i===0} aria-label="往前" className="w-7 h-7 rounded border border-line flex items-center justify-center disabled:opacity-30"><ChevL size={14}/></button>
+                        <button onClick={()=>move(i,1)} disabled={i===files.length-1} aria-label="往後" className="w-7 h-7 rounded border border-line flex items-center justify-center disabled:opacity-30"><ChevR size={14}/></button></div>}
+                    </div>))}
+                </div>}
+                <input id="photo" ref={inputRef} type="file" accept="image/*,.heic,.heif,application/pdf,.pdf" multiple hidden onChange={e=>{addFiles(e.target.files);e.target.value='';}}/>
+                {files.length<maxCount&&!busy&&<button onClick={()=>inputRef.current?.click()} className="flex items-center gap-1 px-4 py-2 rounded-lg border border-line text-sm"><ImageIcon size={16}/>{files.length?'再加一頁':'選擇照片或 PDF'}</button>}
+                {pdfBusy&&<div className="flex items-center gap-2 text-sm text-muted"><Loader size={15} className="animate-spin"/>{pdfBusy}</div>}
+              </div>
+              {pdfDoc&&<div className="md:col-span-2 md:order-last rounded-xl border border-line p-3 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-sm truncate max-w-[50%]">📄 {pdfDoc.name}</span>
+                  <span className="text-xs text-muted tnum">共 {pdfDoc.total} 頁・已批改 {Object.keys(pdfDoc.used).length} 頁</span>
+                  <span className="ml-auto flex items-center gap-2 text-sm">
+                    <label htmlFor="per" className="text-muted">每位學生</label>
+                    <select id="per" value={perStudent} onChange={e=>{const n=Number(e.target.value);setPerStudent(n);ls.set('perStudent',n);}} className="rounded-lg border border-line bg-bg px-2 py-1 tnum">
+                      {Array.from({length:Math.max(1,maxCount)},(_,i)=><option key={i} value={i+1}>{i+1} 頁</option>)}</select>
+                    <button onClick={nextUnused} disabled={!!pdfBusy||busy} className="px-3 py-1.5 rounded-lg bg-accent text-onaccent font-bold disabled:opacity-40">選下一位</button>
+                    <button onClick={()=>{revokeUrls(pdfDoc.thumbs);setFiles(a=>{revokeUrls(a.filter(x=>x.pdfName===pdfDoc.name).map(x=>x.url));return a.filter(x=>x.pdfName!==pdfDoc.name);});setPdfDoc(null);}} aria-label="關閉 PDF" className="w-8 h-8 flex items-center justify-center text-muted"><X size={15}/></button>
+                  </span>
+                </div>
+                <p className="text-xs text-muted">點縮圖加入或移除；綠色數字是這篇的頁序，灰色勾號是已經批改過的頁。</p>
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(76px,1fr))] gap-2 max-h-[260px] overflow-y-auto pr-1">
+                  {Array.from({length:pdfDoc.total},(_,k)=>{const i=k+1,idx=files.findIndex(x=>x.pdfName===pdfDoc.name&&x.pdfPage===i),used=pdfDoc.used[i];return(
+                    <button key={i} onClick={()=>togglePdfPage(i)} disabled={busy} aria-pressed={idx>=0} aria-label={`PDF 第 ${i} 頁`}
+                      className={`relative rounded-lg border-2 overflow-hidden bg-bg aspect-[3/4] ${idx>=0?'border-accent':'border-line'} ${used&&idx<0?'opacity-45':''}`}>
+                      {pdfDoc.thumbs[k]?<img src={pdfDoc.thumbs[k]} alt="" className="w-full h-full object-cover"/>:<span className="absolute inset-0 flex items-center justify-center text-xs text-muted">…</span>}
+                      <span className="absolute left-1 bottom-1 text-[10px] bg-fg text-panel rounded px-1 tnum">{i}</span>
+                      {idx>=0&&<span className="absolute right-1 top-1 w-5 h-5 rounded-full bg-accent text-onaccent text-xs font-bold flex items-center justify-center tnum">{idx+1}</span>}
+                      {used&&idx<0&&<span className="absolute right-1 top-1 text-xs font-bold text-muted">✓</span>}
+                    </button>);})}
+                </div>
+              </div>}
+              <div className="flex flex-col gap-3">
+                <label className="text-sm flex flex-col gap-1" htmlFor="stu-in">學生姓名／座號（選填）
+                  <input id="stu-in" value={studentIn} onChange={e=>setStudentIn(e.target.value)} placeholder="例如：12 號 林小美" className="rounded-lg border border-line bg-bg px-3 py-2"/></label>
+                <label className="text-sm flex flex-col gap-1" htmlFor="grade">年級
+                  <select id="grade" value={grade} onChange={e=>setGrade(e.target.value)} className="rounded-lg border border-line bg-bg px-3 py-2">
+                    <option value="">未指定</option>
+                    <optgroup label="國小">{['一','二','三','四','五','六'].map(g=><option key={g} value={g+'年級'}>{g}年級</option>)}</optgroup>
+                    <optgroup label="國中">{['七','八','九'].map(g=><option key={g} value={g+'年級'}>{g}年級</option>)}</optgroup>
+                  </select></label>
+                <label className="text-sm flex flex-col gap-1" htmlFor="topic">作文題目（選填）
+                  <input id="topic" value={topic} onChange={e=>setTopic(e.target.value)} placeholder="照片上沒寫題目時可補充" className="rounded-lg border border-line bg-bg px-3 py-2"/></label>
+                {!sample&&<div className="text-sm rounded-lg bg-pensoft text-pen p-3 flex items-center justify-between gap-2">
+                  <span>尚未設定 Gemini API Key，設定後即可分析作文照片。</span>
+                  <button type="button" onClick={()=>setSettingsOpen(true)} className="shrink-0 px-3 py-1.5 rounded-lg bg-pen text-onaccent text-xs font-bold">立即設定</button>
+                </div>}
+                <label htmlFor="save-mode" className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer ${saveMode?'border-accent bg-accentsoft':'border-line'}`}>
+                  <input id="save-mode" type="checkbox" role="switch" checked={saveMode} onChange={e=>setSaveMode(e.target.checked)} disabled={busy} className="mt-1 w-4 h-4 shrink-0" style={{accentColor:'var(--accent)'}}/>
+                  <span className="text-sm leading-relaxed"><b>省額度模式</b>
+                    <span className="block text-xs text-muted">改用快速模型（{geminiCfg.liteModel}），修正挑 4～8 處、佳句 1～2 句、眉批與評語較精簡；適合大量批閱或免費額度。</span></span></label>
+                {!busy?<button disabled={!sample||!files.length} onClick={analyze} className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-accent text-onaccent font-bold disabled:opacity-40"><Sparkles size={18}/>開始 Gemini 批閱</button>
+                  :<div className="flex flex-col gap-2">
+                    <div className="flex items-center gap-2 text-sm"><Loader size={16} className="animate-spin text-accent"/>{progress}</div>
+                    <div className="text-xs text-muted">逐格辨識與批改較費時，每頁約 30 秒～2 分鐘。</div>
+                    <button onClick={()=>ctl.current?.abort()} className="flex items-center justify-center gap-1 px-4 py-2 rounded-lg border border-line text-sm"><Square size={14}/>停止</button></div>}
+                {err&&<p className="text-sm rounded-lg bg-pensoft text-pen p-3">{err}{files.length>0&&<button onClick={analyze} className="ml-2 underline font-bold">再試一次</button>}</p>}
+                <p className="text-xs text-muted leading-relaxed">AI 辨識結果請對照原稿確認。批閱紀錄、修改與 API Key 只存在這台裝置的瀏覽器中。</p>
+              </div>
+            </div>}
+            <div className="flex flex-col gap-2 pt-4 border-t border-line">
+              <h3 className="font-bold flex items-center gap-2 text-sm"><History size={16}/>批閱紀錄 <span className="font-normal text-muted">（✓ 已完成並匯出）</span></h3>
+              <div className="flex flex-wrap gap-2">
+                <button onClick={()=>{setDoc(sampleDoc);setModal(false);}} className={`text-sm px-3 py-1.5 rounded-full border ${doc.key===sampleDoc.key?'border-accent bg-accentsoft':'border-line'}`}>範例：一次難忘的挑戰</button>
+                {hist.map(h=>(
+                  <span key={h.key} className={`text-sm pl-3 pr-1 py-1 rounded-full border flex items-center gap-1 ${doc.key===h.key?'border-accent bg-accentsoft':'border-line'}`}>
+                    <button onClick={()=>{setDoc(h.doc);setModal(false);}} title={h.time}>{isDone(h.key)&&<span className="text-accent font-bold mr-1">✓</span>}{h.label}</button>
+                    <button onClick={()=>delHist(h.key)} aria-label={`刪除 ${h.label}`} className="w-6 h-6 flex items-center justify-center text-muted"><X size={13}/></button></span>))}
+                {!hist.length&&<span className="text-sm text-muted">批改過的作文會出現在這裡。</span>}
+              </div>
+            </div>
+          </div>
+        </div>)}
+    </div>);
+}
+class ErrorBoundary extends React.Component{
+  constructor(p){super(p);this.state={err:null};}
+  static getDerivedStateFromError(err){return {err};}
+  componentDidCatch(err,info){console.error('畫面發生未預期錯誤',err,info);}
+  render(){
+    if(this.state.err)return (
+      <div className="min-h-full flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-2xl border border-line bg-panel p-6 flex flex-col gap-3">
+          <h2 className="font-bold text-lg text-pen">畫面發生錯誤</h2>
+          <p className="text-sm text-muted leading-relaxed">已攔截錯誤以避免白畫面，您的 API Key 與批閱紀錄皆安全保留。</p>
+          <pre className="text-xs bg-bg p-3 rounded-lg overflow-x-auto text-pen">{String(this.state.err?.message||this.state.err)}</pre>
+          <button onClick={()=>window.location.reload()} className="px-4 py-2 rounded-lg bg-accent text-onaccent text-sm font-bold self-start">重新載入頁面</button>
+        </div>
+      </div>);
+    return this.props.children;
+  }
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<ErrorBoundary><App/></ErrorBoundary>);
+</script>
+</body>
+</html>
