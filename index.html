@@ -677,12 +677,19 @@ function Sheet({L,selected,onSelect}){
     </div>);
 }
 
-/* ===== PDF：支援 A4 直式／橫式、虛線裁切框、只印總評與訂正 ===== */
+/* ===== PDF：支援 A4 直式／橫式、虛線裁切框、完整／總評訂正／只印評分評語佳句 ===== */
+const PDF_CONTENT_MODES=[
+  {k:'full',label:'完整',tag:''},
+  {k:'summary',label:'總評＋訂正',tag:'_總評訂正'},
+  {k:'brief',label:'只印評分・老師的話・佳句',tag:'_評分評語佳句'},
+];
 function getPdfOpts(){
+  const saved=ls.get('pdfContent',null);
+  const content=(saved==='full'||saved==='summary'||saved==='brief')?saved:(ls.get('pdfSummaryOnly',false)?'summary':'full');
   return {
     orient:ls.get('pdfOrient','p'),
     perSheet:ls.get('pdfPerSheet',1),
-    summaryOnly:!!ls.get('pdfSummaryOnly',false),
+    content,
     cutBox:ls.get('pdfCutBox',true)
   };
 }
@@ -735,7 +742,7 @@ function makeFlow(head,right,cols,m){
   f.start();return f;
 }
 function summaryPages(info,m){
-  const f=makeFlow(info.head,'批改總評',1,m),W=f.colW;let ctx=f.ctx;
+  const f=makeFlow(info.head,info.rightLabel||'批改總評',1,m),W=f.colW;let ctx=f.ctx;
   const tFs=m.isP?44:50;
   f.para(`〈${info.title||'未訂題目'}〉`,`700 ${tFs}px ${HAND_FONT}`,'#1b2620',tFs+18);
   f.para(info.meta,`${m.isP?23:26}px ${UI_FONT}`,'#5b6a61',m.isP?34:38);f.y+=14;
@@ -754,8 +761,8 @@ function summaryPages(info,m){
     f.y=y+(m.isP?36:42);f.para(d.desc,`${m.isP?20:22}px ${UI_FONT}`,'#5b6a61',m.isP?30:33);f.y+=10;
   });
   if(info.comment.trim()){f.heading('老師的話');f.para(info.comment,`${m.isP?28:32}px ${HAND_FONT}`,'#cc2229',m.isP?44:50);f.y+=6;}
-  if(info.goods.length){f.heading('佳句');info.goods.forEach(g=>{f.para('「'+g.text+'」',`${m.isP?26:30}px ${HAND_FONT}`,'#22346c',m.isP?38:44);if(g.reason)f.para(g.reason,`${m.isP?20:22}px ${UI_FONT}`,'#5b6a61',m.isP?30:33,20);f.y+=8;});}
-  if(info.fixes.length){f.heading('修正一覽');info.fixes.forEach(x=>{f.para(`${x.type}　${x.original} → ${x.suggested||'（刪除）'}　（第 ${x.page} 頁）`,`${m.isP?23:26}px ${UI_FONT}`,'#1b2620',m.isP?34:38);if(x.reason)f.para(x.reason,`${m.isP?20:22}px ${UI_FONT}`,'#5b6a61',m.isP?30:33,20);f.y+=6;});}
+  if(info.goods.length){f.heading('佳句');info.goods.forEach(g=>{f.ensure(76);f.para('「'+g.text+'」',`${m.isP?26:30}px ${HAND_FONT}`,'#22346c',m.isP?38:44);if(g.reason)f.para(g.reason,`${m.isP?20:22}px ${UI_FONT}`,'#5b6a61',m.isP?30:33,20);f.y+=8;});}
+  if(info.fixes.length){f.heading('修正一覽');info.fixes.forEach(x=>{f.ensure(72);f.para(`${x.type}　${x.original} → ${x.suggested||'（刪除）'}　（第 ${x.page} 頁）`,`${m.isP?23:26}px ${UI_FONT}`,'#1b2620',m.isP?34:38);if(x.reason)f.para(x.reason,`${m.isP?20:22}px ${UI_FONT}`,'#5b6a61',m.isP?30:33,20);f.y+=6;});}
   if(info.formatNote){f.heading('格式提醒');f.para(info.formatNote,`${m.isP?22:24}px ${UI_FONT}`,'#1b2620',m.isP?32:36);}
   footers(f.pages,m);return f.pages;
 }
@@ -812,7 +819,9 @@ async function docCanvases(doc,e,opts){
   const goods=doc.goodOrder.map(g=>doc.goods[g]);
   const fixes=ids.filter(i=>!e.ignored[i]).map(i=>({...C_[i],page:C_[i].page!=null?C_[i].page+1:'—'}));
   const handText=doc.title+doc.paras.join('')+Object.values(e.notes).join('')+doc.pages.flatMap(p=>p.blocks.map(b=>b.note)).join('')+fixes.map(f=>f.suggested+f.original).join('')+typos.map(t=>t.word+t.orig).join('')+e.text+goods.map(g=>g.text).join('')+'原寫每字寫三遍〈〉「」';
-  const uiText=doc.dimensions.map(d=>d.name+d.desc).join('')+fixes.map(f=>f.type+f.reason).join('')+goods.map(g=>g.reason).join('')+doc.formatNote+e.student+doc.grade+doc.stage+'批改總評級分四向度評分老師的話佳句修正一覽格式提醒第頁共錯字訂正個作文學生年級日期分刪除AI助教批閱工作站Ray\'sClassroomLabGemini獨立版沿虛線裁切可直接貼於B516開作文簿黏貼0123456789／（）～・';
+  const content=o.content||(o.summaryOnly?'summary':'full');
+  const brief=content==='brief';
+  const uiText=doc.dimensions.map(d=>d.name+d.desc).join('')+fixes.map(f=>f.type+f.reason).join('')+goods.map(g=>g.reason).join('')+doc.formatNote+e.student+doc.grade+doc.stage+'批改總評評分與評語級分四向度評分老師的話佳句修正一覽格式提醒第頁共錯字訂正個作文學生年級日期分刪除AI助教批閱工作站Ray\'sClassroomLabGemini獨立版沿虛線裁切可直接貼於B516開作文簿黏貼0123456789／（）～・';
   await Promise.all([document.fonts.load(`40px "LXGW WenKai TC"`,handText+toVert(handText)),document.fonts.load(`700 40px "LXGW WenKai TC"`,handText+toVert(handText)),
     document.fonts.load(`26px "Noto Sans TC"`,uiText),document.fonts.load(`700 26px "Noto Sans TC"`,uiText)]).catch(()=>{});
   const date=new Date().toLocaleDateString('zh-TW');
@@ -821,10 +830,10 @@ async function docCanvases(doc,e,opts){
   const render=list=>{const r=[];for(let k=0;k<list.length;k+=o.perSheet){const grp=list.slice(k,k+o.perSheet);
     r.push(sheetPage(grp.map(sh=>layoutFor(sh,40,{showRed:true,ignored:e.ignored,selected:null,notes:e.notes})),head,grp.map(name).join('・'),m));}return r;};
   return [
-    ...(o.summaryOnly?[]:render(sheets.filter(sh=>sh.kind==='essay'))),
-    ...summaryPages({title:doc.title,head,meta:[e.student&&`學生：${e.student}`,doc.grade&&`年級：${S}${doc.grade}`,`批改日期：${date}`].filter(Boolean).join('　'),
-      overall:e.overall,score100:e.score100,dims:doc.dimensions.map((d,i)=>({...d,level:e.levels[i]})),comment:e.text,goods,fixes,formatNote:doc.formatNote},m),
-    ...render(sheets.filter(sh=>sh.kind==='practice')),
+    ...(content==='full'?render(sheets.filter(sh=>sh.kind==='essay')):[]),
+    ...summaryPages({title:doc.title,head,rightLabel:brief?'評分與評語':'批改總評',meta:[e.student&&`學生：${e.student}`,doc.grade&&`年級：${S}${doc.grade}`,`批改日期：${date}`].filter(Boolean).join('　'),
+      overall:e.overall,score100:e.score100,dims:doc.dimensions.map((d,i)=>({...d,level:e.levels[i]})),comment:e.text,goods,fixes:brief?[]:fixes,formatNote:brief?'':doc.formatNote},m),
+    ...(brief?[]:render(sheets.filter(sh=>sh.kind==='practice'))),
   ];
 }
 
@@ -974,11 +983,11 @@ function Workstation({doc,sample,downloads,showRed,onNext,onSaved,saveMode,onOpe
   const [toast,setToast]=useState(null);
   const [orient,setOrient]=useState(()=>ls.get('pdfOrient','p'));
   const [perSheet,setPerSheet]=useState(()=>ls.get('pdfPerSheet',1));
-  const [summaryOnly,setSummaryOnly]=useState(()=>!!ls.get('pdfSummaryOnly',false));
+  const [pdfContent,setPdfContent]=useState(()=>getPdfOpts().content);
   const [cutBox,setCutBox]=useState(()=>ls.get('pdfCutBox',true));
   useEffect(()=>{ls.set('pdfOrient',orient);},[orient]);
   useEffect(()=>{ls.set('pdfPerSheet',perSheet);},[perSheet]);
-  useEffect(()=>{ls.set('pdfSummaryOnly',summaryOnly);},[summaryOnly]);
+  useEffect(()=>{ls.set('pdfContent',pdfContent);},[pdfContent]);
   useEffect(()=>{ls.set('pdfCutBox',cutBox);},[cutBox]);
   const mctl=useRef(null),taRef=useRef(null),stageRef=useRef(null),swipe=useRef(null);
   const size=useSize(stageRef);
@@ -1035,13 +1044,14 @@ function Workstation({doc,sample,downloads,showRed,onNext,onSaved,saveMode,onOpe
     if(!window.jspdf){setToast({err:true,msg:'PDF 工具沒有載入成功，請確認網路連線並重新整理頁面後再試。'});return;}
     setExporting(true);
     try{
-      const pdfOpts={orient,perSheet,summaryOnly,cutBox};
+      const pdfOpts={orient,perSheet,content:pdfContent,cutBox};
       const isP=orient==='p',mmW=isP?210:297,mmH=isP?297:210;
       const canvases=await docCanvases(doc,{ignored,levels,overall,score100,notes,text,student},pdfOpts);
       const {jsPDF}=window.jspdf;const pdf=new jsPDF({unit:'mm',format:'a4',orientation:isP?'p':'l',compress:true});
       canvases.forEach((c,i)=>{if(i)pdf.addPage('a4',isP?'p':'l');pdf.addImage(c.toDataURL('image/jpeg',0.9),'JPEG',0,0,mmW,mmH);});
       const date=new Date().toLocaleDateString('zh-TW');
-      const tag=`${isP?'直式':'橫式'}${summaryOnly?'_總評訂正':''}`;
+      const modeTag=(PDF_CONTENT_MODES.find(m=>m.k===pdfContent)||PDF_CONTENT_MODES[0]).tag;
+      const tag=`${isP?'直式':'橫式'}${modeTag}`;
       await downloads.save({filename:`${safeName(student)||'作文'}_${safeName(doc.title)||'批改'}_${tag}_${date.replace(/\//g,'-')}.pdf`,data:pdf.output('blob')});
       setDone(true);onSaved&&onSaved(doc.key);
       setToast({msg:`已存檔並開始下載 ${isP?'A4 直式':'A4 橫式'} PDF`});
@@ -1115,17 +1125,17 @@ function Workstation({doc,sample,downloads,showRed,onNext,onSaved,saveMode,onOpe
               <span className="flex items-center gap-1" role="radiogroup" aria-label="PDF 紙張方向">
                 {[['p','A4 直式'],['l','A4 橫式']].map(([v,lbl])=><button key={v} role="radio" aria-checked={orient===v} onClick={()=>setOrient(v)}
                   className={`px-2 py-1 rounded-md border ${orient===v?'border-accent bg-accentsoft text-accent font-bold':'border-line'}`}>{lbl}</button>)}</span>
-              {!summaryOnly&&<span className="flex items-center gap-1" role="radiogroup" aria-label="每張紙放幾頁作文">
+              {pdfContent==='full'&&<span className="flex items-center gap-1" role="radiogroup" aria-label="每張紙放幾頁作文">
                 {[1,2].map(n=><button key={n} role="radio" aria-checked={perSheet===n} onClick={()=>setPerSheet(n)}
                   className={`px-2 py-1 rounded-md border ${perSheet===n?'border-accent bg-accentsoft text-accent font-bold':'border-line'}`}>每張 {n} 頁</button>)}</span>}
-            </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <label htmlFor="pdf-cut" className="flex items-center gap-1.5 cursor-pointer select-none">
+              <label htmlFor="pdf-cut" className="flex items-center gap-1 cursor-pointer select-none">
                 <input id="pdf-cut" type="checkbox" checked={cutBox} onChange={e=>setCutBox(e.target.checked)} className="w-3.5 h-3.5" style={{accentColor:'var(--accent)'}}/>
-                <span>虛線裁切框{orient==='p'?'（適配 B5 作文簿）':''}</span></label>
-              <label htmlFor="pdf-sum" className="flex items-center gap-1.5 cursor-pointer select-none">
-                <input id="pdf-sum" type="checkbox" checked={summaryOnly} onChange={e=>setSummaryOnly(e.target.checked)} className="w-3.5 h-3.5" style={{accentColor:'var(--accent)'}}/>
-                <span>只印總評與訂正（不印作文稿）</span></label>
+                <span>虛線裁切框{orient==='p'?'（B5）':''}</span></label>
+            </div>
+            <div className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="PDF 匯出內容">
+              <span>內容：</span>
+              {PDF_CONTENT_MODES.map(m=><button key={m.k} role="radio" aria-checked={pdfContent===m.k} onClick={()=>setPdfContent(m.k)}
+                className={`px-2 py-1 rounded-md border ${pdfContent===m.k?'border-accent bg-accentsoft text-accent font-bold':'border-line'}`}>{m.label}</button>)}
             </div>
           </div>
         </div>
@@ -1331,7 +1341,7 @@ function BatchPanel(p){
           <button onClick={p.exportClassPdf} className="px-3 py-2 rounded-lg bg-pen text-onaccent text-sm font-bold flex items-center gap-1"><FileDown size={15}/>全班合併 PDF（{p.bDone.length} 位）</button>
           <button onClick={p.exportCsv} className="px-3 py-2 rounded-lg border border-line text-sm flex items-center gap-1"><ListChecks size={15}/>成績總表 CSV</button>
           {p.bExport&&<span className="text-xs text-muted w-full">{p.bExport}</span>}
-          <span className="text-xs text-muted w-full">匯出會套用每篇修改與目前 PDF 設定（{(()=>{const o=getPdfOpts();return `${o.orient==='p'?'A4 直式':'A4 橫式'}${o.cutBox?'・含虛線裁切框':''}${o.summaryOnly?'・只印總評與訂正':`・每張 ${o.perSheet} 頁`}`;})()}）。</span>
+          <span className="text-xs text-muted w-full">匯出會套用每篇修改與目前 PDF 設定（{(()=>{const o=getPdfOpts();const ml=(PDF_CONTENT_MODES.find(m=>m.k===o.content)||PDF_CONTENT_MODES[0]).label;return `${o.orient==='p'?'A4 直式':'A4 橫式'}${o.cutBox?'・含虛線裁切框':''}・${ml}${o.content==='full'?`（每張 ${o.perSheet} 頁）`:''}`;})()}）。</span>
         </div>}
       </div>}
     </div>);
@@ -1601,7 +1611,8 @@ function App(){
         const e=ls.get('gradeEdits:'+d.key,{});ls.set('gradeEdits:'+d.key,{...e,done:true});
         await new Promise(r=>setTimeout(r,0));}
       const date=new Date().toLocaleDateString('zh-TW').replace(/\//g,'-');
-      const tag=`${isP?'直式':'橫式'}${o.summaryOnly?'_總評訂正':''}`;
+      const modeTag=(PDF_CONTENT_MODES.find(m=>m.k===o.content)||PDF_CONTENT_MODES[0]).tag;
+      const tag=`${isP?'直式':'橫式'}${modeTag}`;
       await downloads.save({filename:`全班作文批改_${safeName(docs[0]?.title)||'作文'}_${tag}_${date}.pdf`,data:pdf.output('blob')});
       setBExport(`已開始下載全班合併 ${isP?'A4 直式':'A4 橫式'} PDF（${docs.length} 位）。`);force(n=>n+1);
     }catch(e){console.warn(e);setBExport(`匯出沒有完成，請再試一次。${e?.message?`（${String(e.message).slice(0,40)}）`:''}`);}
